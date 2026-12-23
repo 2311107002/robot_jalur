@@ -154,7 +154,7 @@ def main():
                         t_siap = time.monotonic() + C.JEDA_SETELAH_GERAK_S
                         status = f"MENGIKUTI: {ket} | pan {dpan:+.0f} tilt {dtilt:+.0f}"
                     else:
-                        status = f"DI BATAS SERVO: {ket}"
+                        status = f"SERVO DIMATIKAN: {ket}" if servo.mati else f"DI BATAS SERVO: {ket}"
                 else:
                     terkunci, status = True, f"TERKUNCI di kotak tengah"
             elif not di_rumah and now - t_lihat > HILANG_S:
@@ -191,7 +191,8 @@ def main():
         kamera.close()
         if stream:
             stream.close()
-        print("Selesai. Servo kembali ke posisi awal; pan dilepas, tilt tetap menahan kamera.", flush=True)
+        print("Selesai. " + ("Servo dimatikan." if servo.mati else
+                             "Servo kembali ke posisi awal; pan dilepas, tilt tetap menahan kamera."), flush=True)
 
 
 if __name__ == "__main__":
