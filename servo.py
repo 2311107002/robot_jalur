@@ -14,7 +14,7 @@ import config as C
 # =============================================================================================================
 #  True  = servo digerakkan program (mengikuti daun / mark, lalu kembali ke posisi default).
 #  False = program robot TIDAK menyentuh servo sama sekali, hanya lemas.py. Daun dibidik dengan memutar BADAN robot.
-SERVO_AKTIF = True
+SERVO_AKTIF = False
 #  POSISI DEFAULT: dipakai saat Raspberry Pi menyala (servo_default.py), saat setiap program mulai dan selesai, dan
 #  setiap servo.rumah(). Angkanya dari PAN_RUMAH / TILT_RUMAH di config.py -> ubah di config.py saja.
 #  Pengaman: kalau angkanya di luar PAN_BATAS / TILT_BATAS, dipakai batas terdekat supaya braket tidak membentur.
@@ -24,6 +24,10 @@ if (POSISI_PAN, POSISI_TILT) != (C.PAN_RUMAH, C.TILT_RUMAH):
     print(f"PERINGATAN config.py: PAN_RUMAH {C.PAN_RUMAH} / TILT_RUMAH {C.TILT_RUMAH} di luar batas pan {C.PAN_BATAS}, "
           f"tilt {C.TILT_BATAS} -> dipakai pan {POSISI_PAN}, tilt {POSISI_TILT}. Betulkan di config.py.", flush=True)
 # =============================================================================================================
+
+#  Pengaman terakhir: sudut apa pun yang keluar ke pin servo dipaksa di dalam PAN_BATAS / TILT_BATAS.
+#  Hanya program kalibrasi yang boleh mematikannya (untuk mencari batas baru).
+PAKSA_BATAS = True
 
 PWM_ROOT = "/sys/class/pwm"
 KANAL_PWM = {12: 0, 18: 0, 13: 1, 19: 1}     # GPIO -> kanal PWM hardware Pi 3
@@ -51,6 +55,7 @@ class HwPwmServo:
     def __init__(self, gpio, sudut_awal):
         if gpio not in KANAL_PWM:
             raise RuntimeError(f"GPIO {gpio} tidak bisa PWM hardware. Pakai GPIO 12 dan 13 (pin fisik 32 dan 33).")
+        self.gpio = gpio
         chip = _cari_pwmchip()
         self.dir = f"{chip}/pwm{KANAL_PWM[gpio]}"
         if not os.path.isdir(self.dir):
@@ -77,6 +82,8 @@ class HwPwmServo:
 
     def atur(self, a):
         a = max(0.0, min(180.0, float(a)))
+        if PAKSA_BATAS:
+            a = _batasi(a, C.TILT_BATAS if self.gpio == C.SERVO_TILT_PIN else C.PAN_BATAS)
         self.sudut = a
         ns = (C.SERVO_MIN_PULSE + (C.SERVO_MAX_PULSE - C.SERVO_MIN_PULSE) * a / 180.0) * 1e9
         _tulis(f"{self.dir}/duty_cycle", max(0, min(self.period, ns)))
