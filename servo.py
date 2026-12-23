@@ -17,8 +17,12 @@ import config as C
 SERVO_AKTIF = True
 #  POSISI DEFAULT: dipakai saat Raspberry Pi menyala (servo_default.py), saat setiap program mulai dan selesai, dan
 #  setiap servo.rumah(). Angkanya dari PAN_RUMAH / TILT_RUMAH di config.py -> ubah di config.py saja.
-POSISI_PAN = C.PAN_RUMAH
-POSISI_TILT = C.TILT_RUMAH
+#  Pengaman: kalau angkanya di luar PAN_BATAS / TILT_BATAS, dipakai batas terdekat supaya braket tidak membentur.
+POSISI_PAN = max(min(C.PAN_BATAS), min(max(C.PAN_BATAS), C.PAN_RUMAH))
+POSISI_TILT = max(min(C.TILT_BATAS), min(max(C.TILT_BATAS), C.TILT_RUMAH))
+if (POSISI_PAN, POSISI_TILT) != (C.PAN_RUMAH, C.TILT_RUMAH):
+    print(f"PERINGATAN config.py: PAN_RUMAH {C.PAN_RUMAH} / TILT_RUMAH {C.TILT_RUMAH} di luar batas pan {C.PAN_BATAS}, "
+          f"tilt {C.TILT_BATAS} -> dipakai pan {POSISI_PAN}, tilt {POSISI_TILT}. Betulkan di config.py.", flush=True)
 # =============================================================================================================
 
 PWM_ROOT = "/sys/class/pwm"
