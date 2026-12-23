@@ -700,3 +700,4 @@ class Otak:
             self._buang(hasil)
         if not self._kendali_aktif or self.state not in ("KERUK", "DEKATI"):
             self.kendali_terakhir = None              # loop kendali terbuka (putar, jalan di jalur, dll.)
+
