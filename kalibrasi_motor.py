@@ -1,357 +1,490 @@
 """
-LEMAS — lepas (detach) dan gerakkan servo kamera secara manual, juga saat program robot sedang berjalan.
-Letakkan di folder robot_jalur. servo.py memanggil file ini, jadi perintah di bawah otomatis tersedia di semua
-program yang memakai PanTilt (main.py). Tidak perlu menempel apa pun.
+KALIBRASI MOTOR: kecepatan saat MENJELAJAH, MENGERUK, MEMBUANG daun, dan BERPUTAR.
 
-Ketik di terminal SAAT PROGRAM BERJALAN, lalu Enter:
-  lepas         servo dilepas 1 detik, lalu OTOMATIS kembali ke posisi (PAN_RUMAH / TILT_RUMAH di config.py),
-                lalu program memakai servo lagi seperti biasa
-  lemas         servo lemas TERUS sampai ada perintah lain
-  p 120         pan ke 120, ditahan        t 50      tilt ke 50, ditahan
-  p +5 | t -2   geser dari sudut terakhir  120 40    pan dan tilt sekaligus
-  rumah         ke PAN_RUMAH / TILT_RUMAH di config.py, ditahan
-  auto          servo dikembalikan ke program (tanpa dilepas dulu)
-  ?             tampilkan daftar ini
-Setelah lemas / p / t / rumah, perintah servo dari program diabaikan sampai kamu mengetik "lepas" atau "auto".
+  python kalibrasi_motor.py             # buka http://<ip-pi>:8080 di HP/laptop (bisa dibawa sambil mengikuti robot)
+  python kalibrasi_motor.py --dummy     # tanpa motor (cek halaman saja)
+  python kalibrasi_motor.py --stream 0  # hanya terminal
 
-HANYA SERVO (tanpa file):
-  python lemas.py                        # kedua servo lemas
-  python lemas.py lepas                  # lepas 1 detik, lalu ke posisi default dan ditahan
-  python lemas.py rumah                  # lepas 1 detik, lalu ke RUMAH (config.py) dan ditahan
-  python lemas.py manual                 # lepas 1 detik, lalu ke posisi default dan ditahan
-  python lemas.py manual 100 50          # sudut lain
+Robot tidak punya encoder: jarak jalur dan sudut belok dihitung dari WAKTU x kecepatan terukur.
+Karena itu setiap kecepatan harus DIUKUR, dan diukur ULANG setiap kali angkanya diubah.
 
-LEMPAR FILE LEWAT SINI (pilihan milik file itu ditulis di belakangnya seperti biasa):
-  python lemas.py main.py                # lepas -> posisi, lalu program memakai servo seperti biasa
-  python lemas.py rumah main.py          # sama, posisi awalnya RUMAH
-  python lemas.py manual 120 50 main.py         # sama, posisi awalnya dari angka yang ditulis
-  python lemas.py lemas main.py          # servo lemas terus selama program
-Dengan cara ini kedua servo selalu dilemaskan setelah file selesai (Ctrl+C, error, atau kill).
-
-Motor DC tidak disentuh oleh lemas.py, tapi file yang dijalankan tetap bisa menggerakkannya.
+Urutan yang disarankan (robot di LANTAI, rake terpasang, baterai penuh):
+  1. PWM MIN   : naikkan duty mentah sampai robot TEPAT mulai berjalan -> "jadikan PWM MIN"
+  2. LURUS     : "uji lurus"; melenceng ke kiri -> ketik "kekiri", melenceng ke kanan -> "kekanan", ulangi
+  3. Tiap mode (jelajah / keruk / buang): atur kecepatan, "uji maju", lalu UKUR:
+       tandai posisi awal (depan roda), "jalankan ukur" (robot maju N detik), ukur jaraknya dengan meteran,
+       isi cm, "hitung" -> cm/detik
+  4. PUTAR     : atur kecepatan, "jalankan ukur putar" (N detik), ukur sudut putarnya (busur / tanda di lantai),
+       isi derajat, "hitung" -> derajat/detik. Cek dengan "uji putar 90°"
+  5. Keruk & buang: atur lama keruk (detik), jumlah & jarak maju-mundur, cek dengan "uji keruk" / "uji buang"
+  6. SIMPAN ke config.py (cadangan otomatis config.py.bak)
+Tombol STOP (atau Ctrl+C) menghentikan motor kapan saja.
+Servo kamera: saat program mulai dibawa ke posisi awal (PAN_RUMAH / TILT_RUMAH di config.py), lalu pan
+dilepas dan tilt tetap ditahan selama kalibrasi motor. --tanpa-servo = servo tidak disentuh sama sekali.
 """
-import glob
-import os
-import runpy
-import select
+import argparse
+import re
 import signal
-import sys
 import threading
 import time
+from pathlib import Path
 
 import config as C
-import servo as S
+import gerak as G
+from gerak import Gerak
 
-# Sudut untuk "manual" kalau angkanya tidak ditulis
-MANUAL_PAN = C.PAN_RUMAH
-MANUAL_TILT = C.TILT_RUMAH
-LEPAS_S = 1.0                  # lama servo dilepas sebelum kembali ke posisi
-KECEPATAN = 60.0               # derajat/detik untuk p / t / rumah (sama dengan kalibrasi_servo.py)
-
-HERE = os.path.dirname(os.path.abspath(__file__))
-# Tugas file ini memang menggerakkan servo, jadi tidak ada gunanya dijalankan dalam mode lemas
-KHUSUS_SERVO = ("gerak_servo.py", "servo_default.py", "kalibrasi_servo.py", "kalibrasi_rumah.py",
-                "cek_kabel_servo.py", "cek_servo.py")
-# File ini sudah membaca perintah dari terminal sendiri (cek_servo.py: hasil ceknya bisa salah kalau servo diperintah)
-PUNYA_TERMINAL = ("kalibrasi_servo.py", "kalibrasi_motor.py", "kalibrasi_rumah.py", "cek_kabel_servo.py",
-                  "cek_servo.py")
-
-# ------------------------------------------------------------------ siapa yang memegang servo: program atau kamu
-_kunci = threading.RLock()
-_servo = {}                                        # GPIO -> objek HwPwmServo yang dipakai program
-_status = {"program": True, "terminal": False}     # program False = perintah servo dari program diabaikan
-_asli_init, _asli_atur, _asli_lepas = S.HwPwmServo.__init__, S.HwPwmServo.atur, S.HwPwmServo.lepas
-
-
-def _init(self, gpio, sudut_awal):
-    with _kunci:
-        lama = _servo.get(gpio)
-        _asli_init(self, gpio, sudut_awal)
-        _servo[gpio] = self
-        if not _status["program"] and lama is not None and lama.aktif:
-            _asli_atur(self, lama.sudut)           # kamu sudah menahan servo ini sebelum program siap
-
-
-def _atur(self, a):
-    with _kunci:
-        if _status["program"]:
-            _asli_atur(self, a)
-        elif self.sudut is None:
-            self.sudut = float(a)
-
-
-def _lepas(self):
-    with _kunci:
-        if _status["program"]:
-            _asli_lepas(self)
-
-
-S.HwPwmServo.__init__, S.HwPwmServo.atur, S.HwPwmServo.lepas = _init, _atur, _lepas
-
-
-def _kanal():
-    return sorted(glob.glob(f"{S.PWM_ROOT}/pwmchip*/pwm[01]/enable"))
-
-
-def lemaskan():
-    """Matikan pulsa kedua servo. True kalau berhasil (atau memang belum ada pulsa)."""
-    berhasil = True
-    for p in _kanal():
-        try:
-            with open(p, "w") as f:
-                f.write("0")
-        except OSError as e:
-            berhasil = False
-            print(f"GAGAL mematikan {p}: {e}", flush=True)
-    return berhasil
-
-
-def lemas_terus():
-    """Kedua servo lemas dan perintah servo dari program diabaikan. Sudut baru dari kamu menyalakannya lagi."""
-    with _kunci:
-        _status["program"] = False
-        for sv in _servo.values():
-            _asli_lepas(sv)
-        return lemaskan()
-
-
-def lepas():
-    """Lepas kedua servo LEPAS_S detik, kembali ke posisi awal program, lalu servo dipakai program lagi."""
-    lemas_terus()
-    time.sleep(LEPAS_S)
-    with _kunci:
-        for gpio, sudut in ((C.SERVO_TILT_PIN, S.POSISI_TILT), (C.SERVO_PAN_PIN, S.POSISI_PAN)):
-            if gpio in _servo:
-                _asli_atur(_servo[gpio], sudut)
-                time.sleep(0.5)
-        _status["program"] = True
-
-
-def _ke_halus(gpio, tujuan):
-    """Servo menyala: bergerak halus. Servo lemas: pulsa menyala langsung di sudut tujuan."""
-    sv = _servo[gpio]
-    while sv.aktif and abs(tujuan - sv.sudut) > 1.0:
-        with _kunci:
-            _asli_atur(sv, sv.sudut + (1.0 if tujuan > sv.sudut else -1.0))
-        time.sleep(1.0 / KECEPATAN)
-    with _kunci:
-        _asli_atur(sv, tujuan)
-
-
-def gerak_manual(pan=None, tilt=None):
-    """Kamu yang menggerakkan servo (None = servo itu tidak diubah)."""
-    if len(_servo) < 2:
-        print("  servo belum disiapkan program (masih memuat YOLO, atau mode --dummy / --diam). Coba lagi nanti.",
-              flush=True)
-        return
-    _status["program"] = False
-    if tilt is not None:
-        _ke_halus(C.SERVO_TILT_PIN, tilt)
-    if pan is not None:
-        _ke_halus(C.SERVO_PAN_PIN, pan)
-    ket = [f"{n} {_servo[g].sudut:g} ({'ditahan' if _servo[g].aktif else 'lemas'})"
-           for n, g in (("pan", C.SERVO_PAN_PIN), ("tilt", C.SERVO_TILT_PIN))]
-    print("  -> " + " | ".join(ket) + "   (ketik auto untuk mengembalikan ke program)", flush=True)
-
-
-def _cek_blok_lama():
-    if S.HwPwmServo.atur is not _atur:
-        print("  PERINGATAN: blok SERVO LEMAS yang lama masih ada di file ini. Hapus dulu, kalau tidak program "
-              "tetap tidak bisa menggerakkan servo.", flush=True)
-
-
-def _jalankan_perintah(baris):
-    k = baris.lower().split()
-    if not k:
-        return
-    if k == ["?"]:
-        print(__doc__, flush=True)
-    elif k == ["lepas"]:
-        lepas()
-        print(f"  -> servo dilepas, lalu kembali ke pan {S.POSISI_PAN:g} | tilt {S.POSISI_TILT:g}. "
-              "Program memakai servo lagi.", flush=True)
-        _cek_blok_lama()
-    elif k == ["lemas"]:
-        if lemas_terus():
-            print("  -> kedua servo LEMAS terus. Ketik lepas / p 120 / t 40 / rumah untuk menyalakan lagi.", flush=True)
-    elif k in (["rumah"], ["ke", "rumah"]):
-        gerak_manual(float(S.POSISI_PAN), float(S.POSISI_TILT))
-    elif k == ["auto"]:
-        if len(_servo) == 2:
-            gerak_manual(float(S.POSISI_PAN), float(S.POSISI_TILT))
-        _status["program"] = True
-        print("  -> AUTO: servo dikendalikan program lagi.", flush=True)
-        _cek_blok_lama()
-    elif k[0] in ("p", "t") and len(k) == 2:
-        gpio, batas = ((C.SERVO_PAN_PIN, C.PAN_BATAS) if k[0] == "p" else (C.SERVO_TILT_PIN, C.TILT_BATAS))
-        v = float(k[1])
-        if k[1][0] in "+-" and gpio in _servo:
-            v += _servo[gpio].sudut
-        v = S._batasi(v, batas)
-        gerak_manual(**{"pan" if k[0] == "p" else "tilt": v})
-    elif len(k) == 2:
-        gerak_manual(S._batasi(float(k[0]), C.PAN_BATAS), S._batasi(float(k[1]), C.TILT_BATAS))
-    else:
-        raise ValueError
-
-
-def _baca_terminal():
-    sisa = b""
-    while True:
-        try:
-            if not select.select([0], [], [], 0.3)[0]:
-                continue
-            data = os.read(0, 1024)
-        except (OSError, ValueError):
-            return
-        if not data:                               # tidak ada terminal (mis. dijalankan systemd)
-            return
-        *baris, sisa = (sisa + data).split(b"\n")
-        for b in baris:
-            teks = b.decode(errors="replace").strip()
-            try:
-                _jalankan_perintah(teks)
-            except ValueError:
-                print(f"  perintah tidak dikenal: {teks}   (contoh: lepas | lemas | p 120 | t 50 | 120 40 | rumah | auto)",
-                      flush=True)
-            except OSError as e:
-                print(f"  GAGAL menulis ke servo: {e}", flush=True)
-
-
-def perintah():
-    """Terima perintah lepas / lemas / p / t / rumah / auto dari terminal selama program berjalan."""
-    if _status["terminal"]:
-        return
-    nama = os.path.basename(sys.argv[0])
-    if nama in PUNYA_TERMINAL:
-        return
-    try:                                           # berjalan di latar (&): jangan membaca terminal
-        if os.isatty(0) and os.tcgetpgrp(0) != os.getpgrp():
-            return
-    except OSError:
-        return
-    _status["terminal"] = True
-    threading.Thread(target=_baca_terminal, daemon=True).start()
-    print("Perintah servo (ketik saat program berjalan): lepas | lemas | p 120 | t 50 | 120 40 | rumah | auto | ?",
-          flush=True)
-
-
-def ke_posisi(pan, tilt):
-    """Lepas dulu, lalu bawa servo ke sudut itu dan tahan. Tilt dulu, lalu pan, supaya arus kedua servo tidak naik bersamaan."""
-    S.POSISI_PAN, S.POSISI_TILT = pan, tilt        # dipakai juga oleh file yang dijalankan sesudah ini
-    lemaskan()
-    time.sleep(LEPAS_S)
-    S.HwPwmServo(C.SERVO_TILT_PIN, tilt)
-    time.sleep(0.5)
-    S.HwPwmServo(C.SERVO_PAN_PIN, pan)
-    time.sleep(0.5)
-
-
-def program_lain():
-    """Program robot lain yang sedang jalan dan bisa ikut menggerakkan servo: [(pid, perintah)]."""
-    nama = {os.path.basename(p) for p in glob.glob(f"{HERE}/*.py")} | {"tracking_daun.py"}
-    hasil = []
-    for p in glob.glob("/proc/[0-9]*/cmdline"):
-        pid = int(p.split("/")[2])
-        try:
-            with open(p, "rb") as f:
-                arg = f.read().decode(errors="replace").split("\0")
-        except OSError:
-            continue
-        if pid != os.getpid() and "python" in os.path.basename(arg[0]) \
-                and any(os.path.basename(x) in nama for x in arg[1:]):
-            hasil.append((pid, " ".join(arg).strip()))
-    return hasil
-
-
-def baca_argumen(arg):
-    """-> (mode, pan, tilt, file, pilihan_file)"""
-    arg = list(arg)
-    mode, pan, tilt = ("lepas" if arg and S.SERVO_AKTIF else "lemas"), None, None
-    if arg and arg[0].lower() in ("lemas", "lepas", "rumah", "manual"):
-        mode = arg.pop(0).lower()
-    if mode == "lepas":
-        pan, tilt = float(S.POSISI_PAN), float(S.POSISI_TILT)
-    elif mode == "rumah":
-        pan, tilt = float(S.POSISI_PAN), float(S.POSISI_TILT)
-    elif mode == "manual":
-        angka = []
-        while arg and not arg[0].endswith(".py") and len(angka) < 2:
-            try:
-                angka.append(float(arg[0]))
-            except ValueError:
-                break
-            arg.pop(0)
-        if len(angka) == 1:
-            raise SystemExit("Tulis dua angka: pan lalu tilt. Contoh: python lemas.py manual 120 40")
-        minta = angka or [float(MANUAL_PAN), float(MANUAL_TILT)]
-        pan, tilt = S._batasi(minta[0], C.PAN_BATAS), S._batasi(minta[1], C.TILT_BATAS)
-        if [pan, tilt] != minta:
-            print(f"Dibatasi config.py (pan {C.PAN_BATAS}, tilt {C.TILT_BATAS}): dipakai pan {pan:g}, tilt {tilt:g}")
-    if not arg:
-        return mode, pan, tilt, None, []
-    if not arg[0].endswith(".py"):
-        raise SystemExit(f"Tidak dikenal: {arg[0]}\n{__doc__}")
-    file = os.path.abspath(arg[0])
-    if not os.path.isfile(file):                   # dijalankan dari folder lain: cari di folder lemas.py
-        file = os.path.join(HERE, arg[0])
-    if not os.path.isfile(file):
-        raise SystemExit(f"File tidak ditemukan: {arg[0]}")
-    if os.path.dirname(file) != HERE:
-        raise SystemExit(f"{arg[0]} ada di folder lain (config.py dan servo.py-nya berbeda). "
-                         "Salin lemas.py ke folder itu, lalu jalankan dari sana.")
-    if os.path.basename(file) == os.path.basename(__file__):
-        raise SystemExit("lemas.py tidak bisa menjalankan dirinya sendiri.")
-    if mode == "lemas" and os.path.basename(file) in KHUSUS_SERVO:
-        raise SystemExit(f"{arg[0]} tugasnya menggerakkan servo, jadi tidak bisa dalam mode lemas. "
-                         f"Jalankan langsung: python {arg[0]}")
-    return mode, pan, tilt, file, arg[1:]
+HERE = Path(__file__).resolve().parent
+MODE = {"jelajah": ("SPEED_JELAJAH", "JELAJAH_CM_S"), "keruk": ("SPEED_KERUK", "KERUK_CM_S"),
+        "buang": ("SPEED_BUANG", "BUANG_CM_S")}
+KUNCI = ["SPEED_JELAJAH", "JELAJAH_CM_S", "SPEED_KERUK", "KERUK_CM_S", "SPEED_BUANG", "BUANG_CM_S",
+         "SPEED_PUTAR", "PUTAR_DERAJAT_S", "PUTAR_TUNDA_S", "MOTOR_PWM_MIN", "MOTOR_KICK_S", "MOTOR_SKALA_KIRI", "MOTOR_SKALA_KANAN",
+         "JELAJAH_MAJU_S", "JELAJAH_BERHENTI_S", "JELAJAH_LANGKAH_CM", "KERUK_S", "BUANG_ULANG", "BUANG_MAJU_CM", "BUANG_MUNDUR_AKHIR_CM"]
 
 
 def _berhenti_rapi(*_):
     raise KeyboardInterrupt
 
 
+signal.signal(signal.SIGTERM, _berhenti_rapi)
+signal.signal(signal.SIGHUP, _berhenti_rapi)
+
+BANTUAN = """
+Perintah terminal (mode: j = jelajah, k = keruk, b = buang):
+  j 50 | k 60 | b 60 | p 75     atur kecepatan jelajah / keruk / buang / putar (0..100)
+  uji j [detik]                 maju sekian detik (bawaan 2) dengan kecepatan mode itu
+  mundur j [detik]              mundur
+  ukur j [detik]                maju untuk diukur (bawaan 3 s), lalu:  cm 45   -> cm/detik mode itu
+  ukurputar [detik]             putar kanan untuk diukur (bawaan 2 s), lalu:  deg 170   -> derajat/detik
+  kanan 90 | kiri 90            uji putar memakai derajat/detik sekarang, lalu:
+  dapat 45                      sudut yang BENAR-BENAR ditempuh -> PUTAR_TUNDA_S dikoreksi otomatis
+  tunda 0.15                    atur PUTAR_TUNDA_S manual (waktu motor mulai berputar)
+  lurus [detik]                 maju lurus (jelajah) untuk cek melenceng
+  kekiri [0.03] | kekanan       robot melenceng ke kiri / kanan saat lurus -> dikoreksi sedikit, lalu uji lagi
+  skala 1.05 1.0                MOTOR_SKALA_KIRI KANAN (ditulis langsung)
+  duty 50 [detik]               duty MENTAH % tanpa kompensasi (mencari PWM MIN), lalu:  pwmmin 50
+  kick 0.15                     MOTOR_KICK_S
+  keruk 3 | ujikeruk            lama keruk (detik) / uji keruk
+  buang 3 12 30 | ujibuang      ulang, cm tiap maju-mundur, cm mundur akhir / uji buang
+  langkah 10                    jelajah jalan-berhenti 10 langkah, ukur jarak totalnya, lalu:  cml 65  -> cm per langkah
+  maju 0.3 | henti 1.5          lama tiap maju / berhenti saat jelajah (detik). henti 0 = jalan terus
+  hasil | simpan | stop (atau s) | ? bantuan | q keluar
+"""
+
+HALAMAN = """<!doctype html><html><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1"><title>Kalibrasi Motor</title>
+<style>body{margin:0;background:#111;color:#ddd;font-family:sans-serif;text-align:center;padding-bottom:20px}
+#st{font-size:15px;margin:8px;min-height:1.3em}.b{background:#222;border-radius:10px;margin:8px auto;padding:8px;max-width:720px}
+input[type=range]{width:92%}input[type=number]{width:70px;font-size:16px}
+button{font-size:16px;padding:9px 12px;margin:3px;border:0;border-radius:8px;background:#37474f;color:#fff}
+.s{background:#2e7d32}.w{background:#c62828}h3{margin:4px 0}small{color:#9e9e9e}
+#stop{font-size:26px;padding:14px 60px;position:sticky;top:4px;z-index:9}</style></head><body>
+<button id="stop" class="w" onclick="cmd({aksi:'stop'})">STOP</button>
+<div id="st">menghubungkan...</div>
+<div id="mode"></div>
+<div class="b"><h3>PUTAR di tempat: kecepatan <span id="v_putar">-</span> <small id="u_putar"></small></h3>
+<input type="range" min="0" max="100" id="r_putar" oninput="kec('putar',this.value)"><br>
+<button onclick="cmd({aksi:'putar',deg:90})">uji putar kanan 90&deg;</button>
+<button onclick="cmd({aksi:'putar',deg:-90})">uji putar kiri 90&deg;</button><br>
+ukur: <input type="number" id="d_putar" value="2" step="0.5"> detik
+<button onclick="cmd({aksi:'ukur_putar',detik:+d_putar.value})">jalankan ukur putar</button><br>
+sudut terukur <input type="number" id="h_putar" placeholder="derajat">
+<button class="s" onclick="cmd({aksi:'hitung_putar',deg:+h_putar.value})">hitung &deg;/detik</button></div>
+<div class="b"><h3>LURUS (skala kiri / kanan)</h3>
+kiri <input type="number" id="sk" step="0.01" min="0.5" max="1"> kanan <input type="number" id="sn" step="0.01" min="0.5" max="1">
+<button onclick="cmd({aksi:'skala',kiri:+sk.value,kanan:+sn.value})">pakai</button>
+<button onclick="cmd({aksi:'uji',mode:'jelajah',detik:3})">uji lurus 3 s</button><br>
+<small>melenceng ke KANAN -> kecilkan KIRI; melenceng ke KIRI -> kecilkan KANAN</small></div>
+<div class="b"><h3>PWM MIN (duty mentah tanpa kompensasi): <span id="v_duty">50</span> %</h3>
+<input type="range" min="0" max="100" value="50" id="r_duty" oninput="v_duty.textContent=this.value"><br>
+<button onclick="cmd({aksi:'duty',duty:+r_duty.value,detik:1})">uji 1 s</button>
+<button class="s" onclick="cmd({aksi:'pwmmin',nilai:+r_duty.value})">jadikan PWM MIN</button>
+<small id="u_pwm"></small><br>
+kick <input type="number" id="kick" step="0.05" min="0" max="0.5"> s
+<button onclick="cmd({aksi:'kick',nilai:+kick.value})">pakai</button></div>
+<div class="b"><h3>KERUK &amp; BUANG</h3>
+lama keruk <input type="number" id="ks" step="0.5"> s
+<button onclick="cmd({aksi:'set',kunci:'KERUK_S',nilai:+ks.value})">pakai</button>
+<button onclick="cmd({aksi:'uji_keruk'})">uji keruk</button><br>
+buang: <input type="number" id="bu" step="1"> x maju-mundur <input type="number" id="bc" step="1"> cm,
+mundur akhir <input type="number" id="bm" step="5"> cm
+<button onclick="cmd({aksi:'buang_set',ulang:+bu.value,cm:+bc.value,akhir:+bm.value})">pakai</button>
+<button onclick="cmd({aksi:'uji_buang'})">uji buang</button></div>
+<div class="b"><pre id="hs" style="text-align:left;font-size:13px;white-space:pre-wrap;margin:4px"></pre>
+<button class="s" onclick="if(confirm('Tulis hasil ke config.py?'))cmd({aksi:'simpan'})">SIMPAN ke config.py</button></div>
+<script>
+const M={jelajah:'MENJELAJAH (jalan di jalur)',keruk:'MENGERUK (menyerok daun)',buang:'MEMBUANG (maju-mundur di mark)'};
+let html='';for(const m in M){html+=`<div class="b"><h3>${M[m]}: kecepatan <span id="v_${m}">-</span> <small id="u_${m}"></small></h3>
+<input type="range" min="0" max="100" id="r_${m}" oninput="kec('${m}',this.value)"><br>
+<button onclick="cmd({aksi:'uji',mode:'${m}',detik:2})">uji maju 2 s</button>
+<button onclick="cmd({aksi:'uji',mode:'${m}',detik:2,mundur:true})">uji mundur 2 s</button><br>
+ukur: <input type="number" id="d_${m}" value="3" step="0.5"> detik
+<button onclick="cmd({aksi:'ukur',mode:'${m}',detik:+document.getElementById('d_${m}').value})">jalankan ukur</button><br>
+jarak terukur <input type="number" id="h_${m}" placeholder="cm">
+<button class="s" onclick="cmd({aksi:'hitung',mode:'${m}',cm:+document.getElementById('h_${m}').value})">hitung cm/detik</button></div>`}
+document.getElementById('mode').innerHTML=html;
+let sibuk=0,isi=0;
+function cmd(d){return fetch('/cmd',{method:'POST',body:JSON.stringify(d)}).then(r=>r.json()).then(tampil)}
+function kec(m,v){sibuk=Date.now();document.getElementById('v_'+m).textContent=v;cmd({aksi:'kecepatan',mode:m,nilai:+v})}
+function tampil(d){st.textContent=d.error?('ERROR: '+d.error):(d.pesan||d.status);let i=d.info;if(!i)return;
+  const h=i.hasil;
+  if(Date.now()-sibuk>800){for(const m of ['jelajah','keruk','buang','putar']){
+    const k=m=='putar'?'SPEED_PUTAR':'SPEED_'+m.toUpperCase();document.getElementById('r_'+m).value=h[k];
+    document.getElementById('v_'+m).textContent=h[k];}}
+  for(const m of ['jelajah','keruk','buang'])document.getElementById('u_'+m).textContent=
+    h[m.toUpperCase()+'_CM_S']+' cm/s'+(i.perlu_ukur.includes(m)?'  (UKUR ULANG!)':'');
+  u_putar.textContent=h.PUTAR_DERAJAT_S+' °/s'+(i.perlu_ukur.includes('putar')?'  (UKUR ULANG!)':'');
+  u_pwm.textContent='PWM MIN sekarang '+h.MOTOR_PWM_MIN+' %';
+  if(!isi){sk.value=h.MOTOR_SKALA_KIRI;sn.value=h.MOTOR_SKALA_KANAN;kick.value=h.MOTOR_KICK_S;ks.value=h.KERUK_S;
+    bu.value=h.BUANG_ULANG;bc.value=h.BUANG_MAJU_CM;bm.value=h.BUANG_MUNDUR_AKHIR_CM;isi=1;}
+  hs.textContent=Object.entries(h).map(([k,v])=>k+' = '+v).join('\\n');}
+setInterval(()=>fetch('/status').then(r=>r.json()).then(tampil).catch(()=>st.textContent='tidak terhubung'),600);
+</script></body></html>""".encode()
+
+
+def tulis_config(hasil):
+    """Ganti nilai di config.py, komentar di belakang baris dipertahankan. Cadangan: config.py.bak."""
+    p = HERE / "config.py"
+    s = p.read_text()
+    (HERE / "config.py.bak").write_text(s)
+    for k, v in hasil.items():
+        nilai = repr(round(v, 3)) if isinstance(v, float) else repr(v)
+        s, n = re.subn(rf"^({k}\s*=\s*)([^#\n]*?)(\s*(#.*)?)$", lambda m: m.group(1) + nilai + m.group(3), s,
+                       count=1, flags=re.M)
+        if not n:
+            s = s.rstrip("\n") + f"\n{k} = {nilai}\n"
+    p.write_text(s)
+    for f in (HERE / "__pycache__").glob("config.*.pyc"):
+        try:
+            f.unlink()
+        except OSError:
+            pass
+
+
+class KalMotor:
+    def __init__(self, dummy=False, servo=None):
+        from motor import Motor, MotorDummy
+        self.servo = servo                  # PanTilt atau None
+        self.motor = MotorDummy() if dummy else Motor()
+        self.g = Gerak(self.motor)
+        self.hasil = {k: getattr(C, k) for k in KUNCI}
+        self.perlu_ukur = set()
+        self.ukur = None                    # (mode, detik) ukur terakhir menunggu hasil meteran
+        self.ukur_putar = None
+        self._duty_timer = None
+
+    def _servo_default(self):
+        """Tidak melakukan apa-apa: servo sudah dibawa ke posisi awal lalu dimatikan saat program mulai
+        (servo yang menyala bergetar dan berisik selama kalibrasi motor)."""
+        return
+
+    def _pakai(self, k, v):
+        """Nilai baru langsung dipakai uji berikutnya (config di memori), disimpan ke file saat SIMPAN."""
+        self.hasil[k] = v
+        setattr(C, k, v)
+
+    def stop(self):
+        if self._duty_timer:
+            self._duty_timer.cancel()
+        self.g.stop()
+        self.motor.drive(0, 0)
+        return "STOP"
+
+    # ---- perintah
+    def kecepatan(self, mode, v):
+        v = int(max(0, min(100, v)))
+        k = "SPEED_PUTAR" if mode == "putar" else MODE[mode][0]
+        if self.hasil[k] != v:
+            self._pakai(k, v)
+            self.perlu_ukur.add(mode)
+        return f"kecepatan {mode} = {v}" + ("  -> UKUR ULANG cm/s" if mode != "putar" else "  -> UKUR ULANG °/s")
+
+    def uji(self, mode, detik=2.0, mundur=False):
+        self._servo_default()
+        detik = max(0.2, min(5.0, float(detik)))
+        self.g.jalankan(G.maju_waktu(detik, mode, mundur=mundur))
+        return f"{'mundur' if mundur else 'maju'} {detik:.1f} s, kecepatan {mode} {self.hasil[MODE[mode][0]]}"
+
+    def mulai_ukur(self, mode, detik=3.0):
+        self._servo_default()
+        detik = max(1.0, min(10.0, float(detik)))
+        self.ukur = (mode, detik)
+        self.g.jalankan(G.maju_waktu(detik, mode))
+        return f"UKUR {mode}: maju {detik:.1f} s. Ukur jaraknya dengan meteran, lalu isi cm dan tekan hitung"
+
+    def uji_langkah(self, n=10):
+        n = max(1, min(30, int(n)))
+        if self.hasil["JELAJAH_BERHENTI_S"] <= 0:
+            raise ValueError("jalan-berhenti sedang mati (henti 0). Ketik: henti 1.5")
+        self.langkah_terakhir = n
+        self.g.jalankan(G.maju_cm(n * float(self.hasil["JELAJAH_LANGKAH_CM"]), "jelajah"))
+        return (f"{n} langkah: maju {self.hasil['JELAJAH_MAJU_S']} s, berhenti {self.hasil['JELAJAH_BERHENTI_S']} s. "
+                "Ukur jarak totalnya, lalu ketik:  cml <cm>")
+
+    def hitung_langkah(self, cm):
+        if not getattr(self, "langkah_terakhir", None):
+            raise ValueError("jalankan 'langkah 10' dulu")
+        if cm <= 0:
+            raise ValueError("isi jarak (cm) lebih dari 0")
+        self._pakai("JELAJAH_LANGKAH_CM", round(cm / self.langkah_terakhir, 2))
+        return f"JELAJAH_LANGKAH_CM = {self.hasil['JELAJAH_LANGKAH_CM']} cm. Ketik simpan"
+
+    def melenceng(self, sisi, langkah=0.03):
+        """Robot melenceng ke sisi itu -> sisi itu dikuatkan. Sisi yang lebih kuat selalu 1.0 supaya tidak macet."""
+        langkah = max(0.005, min(0.2, float(langkah)))
+        r = float(self.hasil["MOTOR_SKALA_KIRI"]) / max(float(self.hasil["MOTOR_SKALA_KANAN"]), 0.01)
+        r = max(0.6, min(1.6, r + (langkah if sisi == "kiri" else -langkah)))
+        self._pakai("MOTOR_SKALA_KIRI", round(max(r, 1.0), 3))
+        self._pakai("MOTOR_SKALA_KANAN", round(max(1.0 / r, 1.0), 3))
+        return (f"MOTOR_SKALA_KIRI = {self.hasil['MOTOR_SKALA_KIRI']}, MOTOR_SKALA_KANAN = "
+                f"{self.hasil['MOTOR_SKALA_KANAN']}. Uji lagi: langkah 10. Sudah lurus -> simpan")
+
+    def hitung(self, mode, cm):
+        if not self.ukur or self.ukur[0] != mode:
+            raise ValueError(f"jalankan ukur {mode} dulu")
+        if cm <= 0:
+            raise ValueError("isi jarak (cm) lebih dari 0")
+        v = round(cm / self.ukur[1], 2)
+        self._pakai(MODE[mode][1], v)
+        self.perlu_ukur.discard(mode)
+        self.ukur = None
+        return f"{MODE[mode][1]} = {v} cm/detik (kecepatan {self.hasil[MODE[mode][0]]})"
+
+    def mulai_ukur_putar(self, detik=2.0):
+        self._servo_default()
+        detik = max(0.5, min(6.0, float(detik)))
+        self.ukur_putar = detik
+        s = float(self.hasil["SPEED_PUTAR"])
+        self.g.jalankan({"nama": f"ukur putar {detik:.1f} s", "kiri": s, "kanan": -s, "durasi": detik,
+                         "v": 0.0, "w": 0.0})
+        return f"UKUR PUTAR: putar kanan {detik:.1f} s. Ukur sudutnya, isi derajat, tekan hitung"
+
+    def hitung_putar(self, deg):
+        if not self.ukur_putar:
+            raise ValueError("jalankan ukur putar dulu")
+        if deg <= 0:
+            raise ValueError("isi sudut (derajat) lebih dari 0")
+        w = round(deg / self.ukur_putar, 1)
+        self._pakai("PUTAR_DERAJAT_S", w)
+        self.perlu_ukur.discard("putar")
+        self.ukur_putar = None
+        return f"PUTAR_DERAJAT_S = {w} derajat/detik (kecepatan {self.hasil['SPEED_PUTAR']})"
+
+    def putar(self, deg):
+        self._servo_default()
+        aksi = G.putar(float(deg))
+        self.g.jalankan(aksi)
+        self.putar_terakhir = abs(float(deg))
+        return (f"putar {deg:+.0f}° ({aksi['durasi']:.2f} s = {abs(deg):.0f}/{self.hasil['PUTAR_DERAJAT_S']} + tunda "
+                f"{self.hasil['PUTAR_TUNDA_S']} s). Ukur sudut sebenarnya lalu ketik:  dapat <derajat>")
+
+    def dapat(self, deg_nyata):
+        """Sudut putar sebenarnya dari perintah kanan/kiri terakhir -> PUTAR_TUNDA_S dikoreksi otomatis."""
+        if not getattr(self, "putar_terakhir", None):
+            raise ValueError("jalankan 'kanan 90' atau 'kiri 90' dulu")
+        kurang = self.putar_terakhir - float(deg_nyata)       # derajat yang kurang (+) atau kebablasan (-)
+        lama = float(self.hasil["PUTAR_TUNDA_S"])
+        baru = round(max(0.0, lama + kurang / max(float(self.hasil["PUTAR_DERAJAT_S"]), 1.0)), 3)
+        self._pakai("PUTAR_TUNDA_S", baru)
+        return (f"perintah {self.putar_terakhir:.0f}°, nyata {float(deg_nyata):.0f}° -> PUTAR_TUNDA_S {lama} -> {baru} s. "
+                "Ulangi 'kanan 90' untuk cek, lalu simpan")
+
+    def duty(self, persen, detik=1.0):
+        self._servo_default()
+        self.stop()
+        d = max(0.0, min(100.0, float(persen))) / 100.0
+        self.motor.drive_duty(d, d)
+        self._duty_timer = threading.Timer(max(0.2, min(3.0, float(detik))), lambda: self.motor.drive(0, 0))
+        self._duty_timer.start()
+        return f"duty mentah {persen:.0f} % selama {detik:.1f} s. Robot tepat mulai jalan? -> jadikan PWM MIN"
+
+    def uji_keruk(self):
+        self._servo_default()
+        self.g.jalankan(G.maju_waktu(self.hasil["KERUK_S"], "keruk"))
+        return f"keruk: maju {self.hasil['KERUK_S']} s kecepatan {self.hasil['SPEED_KERUK']} " \
+               f"(≈ {self.hasil['KERUK_S'] * self.hasil['KERUK_CM_S']:.0f} cm)"
+
+    def uji_buang(self):
+        self._servo_default()
+        aksi = []
+        for _ in range(int(self.hasil["BUANG_ULANG"])):
+            aksi += [G.maju_cm(self.hasil["BUANG_MAJU_CM"], "buang"), G.maju_cm(-self.hasil["BUANG_MAJU_CM"], "buang")]
+        aksi.append(G.maju_cm(-self.hasil["BUANG_MUNDUR_AKHIR_CM"], "buang"))
+        self.g.jalankan(*aksi)
+        return f"buang: {self.hasil['BUANG_ULANG']}x maju-mundur {self.hasil['BUANG_MAJU_CM']} cm, mundur " \
+               f"{self.hasil['BUANG_MUNDUR_AKHIR_CM']} cm"
+
+    def simpan(self):
+        tulis_config(self.hasil)
+        peringatan = f"  PERINGATAN: belum diukur ulang: {', '.join(sorted(self.perlu_ukur))}" if self.perlu_ukur else ""
+        return "config.py diperbarui (cadangan config.py.bak)." + peringatan
+
+    def info(self):
+        return {"hasil": self.hasil, "perlu_ukur": sorted(self.perlu_ukur)}
+
+    def status(self):
+        return f"motor: {self.g.nama_aksi} | perintah kiri {self.motor.perintah[0]:.0f}, kanan {self.motor.perintah[1]:.0f}"
+
+    def perintah_web(self, d):
+        a = d.get("aksi")
+        aksi = {
+            "stop": lambda: self.stop(),
+            "kecepatan": lambda: self.kecepatan(d["mode"], d["nilai"]),
+            "uji": lambda: self.uji(d["mode"], d.get("detik", 2), d.get("mundur", False)),
+            "ukur": lambda: self.mulai_ukur(d["mode"], d.get("detik", 3)),
+            "hitung": lambda: self.hitung(d["mode"], float(d.get("cm") or 0)),
+            "ukur_putar": lambda: self.mulai_ukur_putar(d.get("detik", 2)),
+            "hitung_putar": lambda: self.hitung_putar(float(d.get("deg") or 0)),
+            "putar": lambda: self.putar(d["deg"]),
+            "skala": lambda: (self._pakai("MOTOR_SKALA_KIRI", round(float(d["kiri"]), 3)),
+                              self._pakai("MOTOR_SKALA_KANAN", round(float(d["kanan"]), 3)),
+                              f"skala kiri {d['kiri']}, kanan {d['kanan']}")[-1],
+            "duty": lambda: self.duty(d["duty"], d.get("detik", 1)),
+            "pwmmin": lambda: (self._pakai("MOTOR_PWM_MIN", int(d["nilai"])), self.perlu_ukur.update(MODE),
+                               self.perlu_ukur.add("putar"), f"MOTOR_PWM_MIN = {int(d['nilai'])} % -> ukur ulang semua")[-1],
+            "kick": lambda: (self._pakai("MOTOR_KICK_S", round(float(d["nilai"]), 2)), f"kick {d['nilai']} s")[-1],
+            "set": lambda: (self._pakai(d["kunci"], float(d["nilai"])), f"{d['kunci']} = {d['nilai']}")[-1]
+            if d.get("kunci") in ("KERUK_S",) else "tidak boleh",
+            "buang_set": lambda: (self._pakai("BUANG_ULANG", int(d["ulang"])), self._pakai("BUANG_MAJU_CM", float(d["cm"])),
+                                  self._pakai("BUANG_MUNDUR_AKHIR_CM", float(d["akhir"])), "pengaturan buang dipakai")[-1],
+            "uji_keruk": lambda: self.uji_keruk(),
+            "uji_buang": lambda: self.uji_buang(),
+            "simpan": lambda: self.simpan(),
+        }.get(a)
+        return {"pesan": aksi()} if aksi else {}
+
+    def close(self):
+        self.stop()
+        self.g.close()
+        self.motor.close()
+        if self.servo is not None:            # servo sudah lemas sejak awal -> pastikan tetap mati
+            self.servo.pan.lepas()            # tilt tetap ditahan
+
+
+def interaktif(k):
+    print(BANTUAN)
+    kode = {"j": "jelajah", "k": "keruk", "b": "buang"}
+    while True:
+        try:
+            b = input(f"[{k.status()}] > ").strip().lower().split()
+        except EOFError:
+            break
+        if not b:
+            continue
+        c, arg = b[0], b[1:]
+        try:
+            if c == "q":
+                break
+            elif c in ("s", "stop"):
+                print(" ", k.stop())
+            elif c == "?":
+                print(BANTUAN)
+            elif c in ("j", "k", "b") and arg:
+                print(" ", k.kecepatan(kode[c], float(arg[0])))
+            elif c == "p" and arg:
+                print(" ", k.kecepatan("putar", float(arg[0])))
+            elif c in ("uji", "mundur") and arg and arg[0] in kode:
+                print(" ", k.uji(kode[arg[0]], float(arg[1]) if len(arg) > 1 else 2.0, mundur=c == "mundur"))
+            elif c == "ukur" and arg and arg[0] in kode:
+                print(" ", k.mulai_ukur(kode[arg[0]], float(arg[1]) if len(arg) > 1 else 3.0))
+            elif c == "cm" and arg:
+                if not k.ukur:
+                    print("  jalankan 'ukur j|k|b' dulu")
+                else:
+                    print(" ", k.hitung(k.ukur[0], float(arg[0])))
+            elif c in ("kekiri", "kekanan"):
+                print(" ", k.melenceng(c[2:], float(arg[0]) if arg else 0.03))
+            elif c == "langkah":
+                print(" ", k.uji_langkah(float(arg[0]) if arg else 10))
+            elif c == "cml" and arg:
+                print(" ", k.hitung_langkah(float(arg[0])))
+            elif c in ("maju", "henti") and arg:
+                kunci = "JELAJAH_MAJU_S" if c == "maju" else "JELAJAH_BERHENTI_S"
+                k._pakai(kunci, max(0.1 if c == "maju" else 0.0, min(5.0, float(arg[0]))))
+                print(f"  {kunci} = {k.hasil[kunci]} s" + ("  -> ukur ulang: langkah 10" if c == "maju" else ""))
+            elif c == "ukurputar":
+                print(" ", k.mulai_ukur_putar(float(arg[0]) if arg else 2.0))
+            elif c == "deg" and arg:
+                print(" ", k.hitung_putar(float(arg[0])))
+            elif c == "dapat" and arg:
+                print(" ", k.dapat(float(arg[0])))
+            elif c == "tunda" and arg:
+                k._pakai("PUTAR_TUNDA_S", max(0.0, float(arg[0])))
+                print(f"  PUTAR_TUNDA_S = {k.hasil['PUTAR_TUNDA_S']} s")
+            elif c in ("kanan", "kiri"):
+                print(" ", k.putar((1 if c == "kanan" else -1) * float(arg[0] if arg else 90)))
+            elif c == "lurus":
+                print(" ", k.uji("jelajah", float(arg[0]) if arg else 3.0))
+            elif c == "skala" and len(arg) == 2:
+                print(" ", k.perintah_web({"aksi": "skala", "kiri": arg[0], "kanan": arg[1]})["pesan"])
+            elif c == "duty" and arg:
+                print(" ", k.duty(float(arg[0]), float(arg[1]) if len(arg) > 1 else 1.0))
+            elif c == "pwmmin" and arg:
+                print(" ", k.perintah_web({"aksi": "pwmmin", "nilai": arg[0]})["pesan"])
+            elif c == "kick" and arg:
+                print(" ", k.perintah_web({"aksi": "kick", "nilai": arg[0]})["pesan"])
+            elif c == "keruk" and arg:
+                print(" ", k.perintah_web({"aksi": "set", "kunci": "KERUK_S", "nilai": arg[0]})["pesan"])
+            elif c == "ujikeruk":
+                print(" ", k.uji_keruk())
+            elif c == "buang" and len(arg) == 3:
+                print(" ", k.perintah_web({"aksi": "buang_set", "ulang": arg[0], "cm": arg[1], "akhir": arg[2]})["pesan"])
+            elif c == "ujibuang":
+                print(" ", k.uji_buang())
+            elif c == "hasil":
+                for kk, v in k.hasil.items():
+                    print(f"  {kk} = {v}")
+                if k.perlu_ukur:
+                    print("  belum diukur ulang:", ", ".join(sorted(k.perlu_ukur)))
+            elif c == "simpan":
+                print(" ", k.simpan())
+            else:
+                print("  perintah tidak dikenal, ketik ? untuk bantuan")
+        except (ValueError, KeyError, IndexError) as e:
+            print("  ", e)
+
+
 def main():
-    if len(sys.argv) > 1 and sys.argv[1] in ("-h", "--help", "?"):
-        print(__doc__)
-        return
-    mode, pan, tilt, file, pilihan = baca_argumen(sys.argv[1:])
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--stream", type=int, default=8080, metavar="PORT", help="port halaman browser (0 = mati)")
+    ap.add_argument("--dummy", action="store_true", help="tanpa motor")
+    ap.add_argument("--tanpa-servo", action="store_true", help="servo kamera tidak disentuh")
+    a = ap.parse_args()
+    servo = None
+    if not a.tanpa_servo:
+        from servo import PanTilt
+        servo = PanTilt(dummy=a.dummy)
+        from servo import POSISI_PAN, POSISI_TILT
+        print(f"Servo: {servo.driver}" if servo.mati else
+              f"Servo ke posisi awal manual: pan {POSISI_PAN} | tilt {POSISI_TILT} ({servo.driver})", flush=True)
+    k = KalMotor(dummy=a.dummy, servo=servo)
+    if servo is not None and not servo.mati:   # posisi awal sudah dikirim -> tunggu servo sampai, lalu MATIKAN pulsa
+        time.sleep(1.0)
+        servo.pan.lepas()                   # tilt tetap ditahan
+        print("Servo sudah di posisi awal. Pan DIMATIKAN (lemas), tilt tetap ditahan, selama kalibrasi motor.",
+              flush=True)
+    print(f"Motor: {k.motor.nama}. Robot di LANTAI, siap dengan meteran. Tombol STOP / perintah 's' menghentikan motor.",
+          flush=True)
+    stream = None
+    berhenti = threading.Event()
+    if a.stream:
+        from stream import MjpegStream
+        stream = MjpegStream(a.stream, halaman=HALAMAN, perintah=k.perintah_web, info=k.info)
 
-    for pid, cmd in program_lain():
-        print(f"PERINGATAN: program lain sedang jalan dan bisa ikut menggerakkan servo -> PID {pid}: {cmd}\n"
-              f"            Hentikan dulu: sudo systemctl stop robot   atau   kill {pid}", flush=True)
-
-    if mode == "lemas":
-        ok = lemas_terus()
-        time.sleep(0.5)
-        nyala = [p for p in _kanal() if open(p).read().strip() == "1"]
-        if not ok:
-            raise SystemExit("Servo BELUM lemas. Coba: sudo python3 lemas.py")
-        if nyala:
-            raise SystemExit("Servo BELUM lemas: pulsa menyala lagi, berarti ada program lain yang menggerakkan servo.")
-        print("Servo LEMAS (pulsa mati).", flush=True)
-    else:
-        ke_posisi(pan, tilt)
-        print(f"Servo dilepas, lalu ke {'POSISI' if mode == 'lepas' else mode.upper()}: pan {pan:g}, tilt {tilt:g} (ditahan)."
-              + ("" if file else " Untuk melemaskan: python lemas.py"), flush=True)
-    if file is None:
-        return
-
-    print(f"Menjalankan {os.path.basename(file)} {' '.join(pilihan)}\n", flush=True)
-    signal.signal(signal.SIGTERM, _berhenti_rapi)      # kill / SSH putus: bagian finally di bawah tetap jalan
-    signal.signal(signal.SIGHUP, _berhenti_rapi)
-    sys.argv = [file] + pilihan
-    sys.modules["lemas"] = sys.modules["__main__"]    # file yang juga berisi 'import lemas' memakai modul yang sama
-    if S.SERVO_AKTIF and os.path.basename(file) not in PUNYA_TERMINAL:
-        perintah()
+        def status_loop():
+            while not berhenti.is_set():
+                stream.status = k.status()
+                time.sleep(0.1)
+        threading.Thread(target=status_loop, daemon=True).start()
     try:
-        runpy.run_path(file, run_name="__main__")
+        interaktif(k)
     except KeyboardInterrupt:
-        pass
+        print()
     finally:
-        if lemas_terus():
-            print("Program selesai, servo LEMAS.", flush=True)
+        berhenti.set()
+        k.close()
+        if stream:
+            stream.close()
+        print("Selesai, motor berhenti.")
 
 
 if __name__ == "__main__":
