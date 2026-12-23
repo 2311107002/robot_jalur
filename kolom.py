@@ -14,6 +14,25 @@ import cv2
 import config as C
 
 
+# --- 3 KOTAK KERUK: daun yang masuk ke sini langsung diserok (maju lurus, tanpa mengunci / mendekat dulu).
+# Nilai bawaan ini dipakai kalau belum ada di config.py.
+for _k, _v in (("KERUK_LANGSUNG", True),       # False = cara lama: kunci di kotak tengah, dekati, baru serok
+               ("KERUK_KOLOM", (2, 4)),        # kotak dari kolom 2 sampai kolom 4
+               ("KERUK_ZONA_ATAS", 0.35)):     # tepi atas kotak (0 = atas gambar, 1 = bawah). Tepi bawah = bawah gambar
+    if not hasattr(C, _k):
+        setattr(C, _k, _v)
+
+
+def di_kolom_keruk(box, W, H):
+    a, b = C.KERUK_KOLOM
+    return a <= kolom_dari_x((box[0] + box[2]) / 2, W, H) <= b
+
+
+def di_kotak_keruk(box, W, H):
+    """Titik tengah box (x1, y1, x2, y2) ada di dalam 3 kotak keruk?"""
+    return di_kolom_keruk(box, W, H) and (box[1] + box[3]) / 2 >= C.KERUK_ZONA_ATAS * H
+
+
 def zona(W, H):
     """(lebar_kolom, jumlah_kolom, kotak_tengah (x1, y1, x2, y2))."""
     n = int(getattr(C, "JUMLAH_KOLOM", 5))
@@ -67,7 +86,8 @@ def tentukan_langkah(box, W, H):
 
 
 def gambar_kolom(frame, kol_aktif=None, terkunci=False, y_atas=0, garis_halangan=None):
-    """Garis 5 kolom, nomor kolom, kotak tengah. frame sudah dalam ukuran tampilan."""
+    """Garis 5 kolom, nomor kolom, kotak keruk (atau kotak tengah). frame sudah dalam ukuran tampilan.
+    terkunci True -> semua kotak hijau; daftar nomor kolom -> hanya kotak di kolom itu yang hijau."""
     h, w = frame.shape[:2]
     lk, n, (kx1, ky1, kx2, ky2) = zona(w, h)
     tengah = kolom_tengah()
@@ -80,7 +100,13 @@ def gambar_kolom(frame, kol_aktif=None, terkunci=False, y_atas=0, garis_halangan
     for k in range(1, n + 1):
         cv2.putText(frame, str(k), (int((k - 0.5) * lk) - 6, h - 10), cv2.FONT_HERSHEY_SIMPLEX, 0.7,
                     (0, 220, 255) if k == kol_aktif else (200, 200, 200), 2, cv2.LINE_AA)
-    cv2.rectangle(frame, (int(kx1), int(ky1)), (int(kx2), int(ky2)), (0, 255, 0) if terkunci else (255, 255, 255), 2)
+    if C.KERUK_LANGSUNG:
+        hijau = terkunci if isinstance(terkunci, (list, tuple, set)) else range(1, n + 1) if terkunci else ()
+        for k in sorted(range(C.KERUK_KOLOM[0], C.KERUK_KOLOM[1] + 1), key=lambda k: k in hijau):   # hijau paling atas
+            cv2.rectangle(frame, (int((k - 1) * lk) + 3, max(y_atas, int(C.KERUK_ZONA_ATAS * h))),
+                          (int(k * lk) - 3, h - 4), (0, 255, 0) if k in hijau else (255, 255, 255), 2)
+    else:
+        cv2.rectangle(frame, (int(kx1), int(ky1)), (int(kx2), int(ky2)), (0, 255, 0) if terkunci else (255, 255, 255), 2)
     cv2.drawMarker(frame, (w // 2, h // 2), (255, 255, 255), cv2.MARKER_CROSS, 16, 1)
     if garis_halangan is not None:                           # batas "dekat" untuk halangan (garis putus merah)
         y = int(garis_halangan * h)

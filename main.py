@@ -26,7 +26,7 @@ import config as C
 from gerak import Gerak
 from jalur import Jalur
 from kamera import Kamera
-from kolom import gambar_kolom
+from kolom import di_kotak_keruk, gambar_kolom, kolom_dari_x
 from otak import Otak
 from pelacak import PelacakTemplate
 from servo import PanTilt
@@ -92,10 +92,14 @@ def gambar(frame, otak, latar, fps, info_atas):
         frame = cv2.resize(frame, None, fx=s, fy=s, interpolation=cv2.INTER_LINEAR)
     h, w = frame.shape[:2]
     kunci = otak.state == "KUNCI" and otak.pengunci is not None
-    gambar_kolom(frame, otak.pengunci.kolom if kunci else None,
-                 terkunci=kunci and otak.pengunci.ket.startswith("TERKUNCI"), y_atas=56,
-                 garis_halangan=C.HALANGAN_Y_BAWAH if otak.state in ("JALAN", "HINDAR", "KEMBALI", "DEKATI") else None)
     hs = otak.hasil
+    segar = hs is not None and time.monotonic() - hs["t_frame"] < 2.0
+    terkunci = kunci and otak.pengunci.ket.startswith("TERKUNCI")
+    if C.KERUK_LANGSUNG:                       # kotak yang berisi daun menjadi hijau
+        terkunci = [kolom_dari_x((d[1] + d[3]) / 2, hs["W"], hs["H"]) for d in hs.get("daun", [])
+                    if di_kotak_keruk(d[1:], hs["W"], hs["H"])] if segar else []
+    gambar_kolom(frame, otak.pengunci.kolom if kunci else None, terkunci=terkunci, y_atas=56,
+                 garis_halangan=C.HALANGAN_Y_BAWAH if otak.state in ("JALAN", "HINDAR", "KEMBALI", "DEKATI") else None)
     if hs is not None and time.monotonic() - hs["t_frame"] < 1.0:     # kotak dari frame lama tidak digambar
         for label in ("daun", "mark", "Manusia", "Object"):
             for conf, x1, y1, x2, y2 in hs.get(label, []):
