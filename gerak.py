@@ -274,3 +274,4 @@ class Gerak:
         self._jalan = False
         self._thread.join(timeout=1)
         self.motor.drive(0, 0)
+
