@@ -33,6 +33,7 @@ import cv2
 import config as C
 from kamera import Kamera
 from kolom import gambar_kolom
+import servo as servo_mod
 from servo import HwPwmServo, ServoDummy, POSISI_PAN, POSISI_TILT, ke_posisi_awal
 
 HERE = Path(__file__).resolve().parent
@@ -422,6 +423,7 @@ def main():
     ap.add_argument("--tanpa-batas", action="store_true", help="slider boleh 0..180 (untuk mencari batas baru)")
     ap.add_argument("--dummy", action="store_true", help="tanpa servo")
     a = ap.parse_args()
+    servo_mod.PAKSA_BATAS = not a.tanpa_batas      # --tanpa-batas: mencari batas baru, pengaman servo.py dimatikan
 
     kal = Kalibrasi(dummy=a.dummy, tanpa_batas=a.tanpa_batas)
     fisik = {12: 32, 13: 33, 18: 12, 19: 35}
