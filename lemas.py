@@ -1,5 +1,8 @@
 """
 LEMAS — lepas (detach) dan gerakkan servo kamera secara manual, juga saat program robot sedang berjalan.
+SEKARANG SERVO DIMATIKAN (SERVO_AKTIF = False di servo.py): program robot tidak menggerakkan servo dan perintah
+terminal di bawah tidak aktif. Yang tetap bisa: bagian HANYA SERVO, mis. python lemas.py manual
+
 Letakkan di folder robot_jalur. servo.py memanggil file ini, jadi perintah di bawah otomatis tersedia di semua
 program yang memakai PanTilt (main.py, uji_kamera_servo.py). Tidak perlu menempel apa pun.
 
@@ -267,7 +270,7 @@ def program_lain():
 def baca_argumen(arg):
     """-> (mode, pan, tilt, file, pilihan_file)"""
     arg = list(arg)
-    mode, pan, tilt = ("lepas" if arg else "lemas"), None, None
+    mode, pan, tilt = ("lepas" if arg and S.SERVO_AKTIF else "lemas"), None, None
     if arg and arg[0].lower() in ("lemas", "lepas", "rumah", "manual"):
         mode = arg.pop(0).lower()
     if mode == "lepas":
@@ -343,7 +346,7 @@ def main():
     signal.signal(signal.SIGHUP, _berhenti_rapi)
     sys.argv = [file] + pilihan
     sys.modules["lemas"] = sys.modules["__main__"]    # file yang juga berisi 'import lemas' memakai modul yang sama
-    if os.path.basename(file) not in PUNYA_TERMINAL:
+    if S.SERVO_AKTIF and os.path.basename(file) not in PUNYA_TERMINAL:
         perintah()
     try:
         runpy.run_path(file, run_name="__main__")
