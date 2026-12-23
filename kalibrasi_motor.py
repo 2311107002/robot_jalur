@@ -414,9 +414,10 @@ def main():
         from servo import PanTilt
         servo = PanTilt(dummy=a.dummy)
         from servo import POSISI_PAN, POSISI_TILT
-        print(f"Servo ke posisi awal manual: pan {POSISI_PAN} | tilt {POSISI_TILT} ({servo.driver})", flush=True)
+        print(f"Servo: {servo.driver}" if servo.mati else
+              f"Servo ke posisi awal manual: pan {POSISI_PAN} | tilt {POSISI_TILT} ({servo.driver})", flush=True)
     k = KalMotor(dummy=a.dummy, servo=servo)
-    if servo is not None:                   # posisi awal sudah dikirim -> tunggu servo sampai, lalu MATIKAN pulsa
+    if servo is not None and not servo.mati:   # posisi awal sudah dikirim -> tunggu servo sampai, lalu MATIKAN pulsa
         time.sleep(1.0)
         servo.pan.lepas()                   # tilt tetap ditahan
         print("Servo sudah di posisi awal. Pan DIMATIKAN (lemas), tilt tetap ditahan, selama kalibrasi motor.",
