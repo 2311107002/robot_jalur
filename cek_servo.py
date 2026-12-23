@@ -23,7 +23,7 @@ import subprocess
 import time
 
 import config as C
-from servo import KANAL_PWM, PanTilt, PWM_ROOT
+from servo import KANAL_PWM, PanTilt, PWM_ROOT, SERVO_AKTIF
 
 KATA = ("main.py", "tracking_daun", "kalibrasi_servo", "kalibrasi_motor", "servo_default", "uji_scan",
         "test_hw", "robot")
@@ -109,6 +109,9 @@ def main():
     if a.pantau:
         pantau(a.detik if a.detik != 15 else 60)
         return
+
+    if not SERVO_AKTIF:
+        raise SystemExit("Servo sedang dimatikan (SERVO_AKTIF = False di servo.py). Yang bisa: python cek_servo.py --pantau")
 
     print("== 1. Program lain yang mungkin menggerakkan servo")
     lain = program_lain()
