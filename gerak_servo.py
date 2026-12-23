@@ -1,9 +1,9 @@
 """
-GERAK SERVO SEDERHANA: pan ke 115, tilt ke 180 (atau sudut lain), lalu ditahan. Tanpa kamera, YOLO, motor, web.
+GERAK SERVO SEDERHANA: ke posisi default config.py (atau sudut lain), lalu ditahan. Tanpa kamera, YOLO, motor, web.
 
-  python gerak_servo.py                       # pan 115, tilt 180, tahan sampai Ctrl+C
-  python gerak_servo.py 90 170                # pan 90, tilt 170
-  python gerak_servo.py --uji                 # bolak-balik pan 115 -> 90 -> 140 -> 115 dan tilt 180 -> 165 -> 180
+  python gerak_servo.py                       # posisi default, tahan sampai Ctrl+C
+  python gerak_servo.py 100 50                # pan 100, tilt 50 (dibatasi PAN_BATAS / TILT_BATAS)
+  python gerak_servo.py --uji                 # bolak-balik ke ujung batas pan dan tilt
   python gerak_servo.py --driver gpiozero     # pakai PWM SOFTWARE (gpiozero), bukan PWM hardware
   python gerak_servo.py --mati                # LANGSUNG matikan pulsa kedua servo (servo lemas), lalu keluar
 
@@ -24,8 +24,10 @@ try:
     import config as C
     PAN_PIN, TILT_PIN = int(C.SERVO_PAN_PIN), int(C.SERVO_TILT_PIN)
     MIN_PULSE, MAX_PULSE = float(C.SERVO_MIN_PULSE), float(C.SERVO_MAX_PULSE)
+    PAN0, TILT0, PAN_BATAS, TILT_BATAS = C.PAN_RUMAH, C.TILT_RUMAH, C.PAN_BATAS, C.TILT_BATAS
 except Exception:
     PAN_PIN, TILT_PIN, MIN_PULSE, MAX_PULSE = 12, 13, 0.0005, 0.0025
+    PAN0, TILT0, PAN_BATAS, TILT_BATAS = 120, 40, (90, 150), (40, 70)
 
 KANAL = {12: 0, 18: 0, 13: 1, 19: 1}         # GPIO -> kanal PWM hardware
 
@@ -97,8 +99,8 @@ class ServoGpiozero:
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("pan", nargs="?", type=float, default=115)
-    ap.add_argument("tilt", nargs="?", type=float, default=180)
+    ap.add_argument("pan", nargs="?", type=float, default=PAN0)
+    ap.add_argument("tilt", nargs="?", type=float, default=TILT0)
     ap.add_argument("--driver", choices=["hw", "gpiozero"], default="hw")
     ap.add_argument("--uji", action="store_true", help="bolak-balik supaya terlihat apakah servo bergerak")
     ap.add_argument("--mati", action="store_true", help="langsung matikan pulsa kedua servo lalu keluar")
@@ -121,6 +123,8 @@ def main():
           f"{MAX_PULSE * 1e6:.0f} µs untuk 0-180°", flush=True)
 
     def pindah(p, t, ket=""):
+        p = max(min(PAN_BATAS), min(max(PAN_BATAS), p))
+        t = max(min(TILT_BATAS), min(max(TILT_BATAS), t))
         pan.ke(p)
         tilt.ke(t)
         (dp, ep), (dt, et) = pan.baca(), tilt.baca()
@@ -130,12 +134,13 @@ def main():
     try:
         if a.uji:
             print("UJI: perhatikan apakah servo benar-benar bergerak ke tiap posisi (2 detik per posisi)")
-            for p, t, ket in ((115, 180, "<- posisi default"), (90, 180, "<- pan ke KIRI"),
-                              (140, 180, "<- pan ke KANAN"), (115, 180, "<- pan lurus lagi"),
-                              (115, 165, "<- tilt MENUNDUK"), (115, 180, "<- tilt datar lagi")):
+            for p, t, ket in ((PAN0, TILT0, "<- posisi default"), (min(PAN_BATAS), TILT0, "<- pan minimum"),
+                              (max(PAN_BATAS), TILT0, "<- pan maksimum"), (PAN0, TILT0, "<- pan default lagi"),
+                              (PAN0, min(TILT_BATAS), "<- tilt minimum"),
+                              (PAN0, max(TILT_BATAS), "<- tilt maksimum"), (PAN0, TILT0, "<- posisi default")):
                 pindah(p, t, ket)
                 time.sleep(2)
-            print("Selesai uji, servo ditahan di pan 115 | tilt 180. Ctrl+C untuk keluar (pulsa dimatikan).")
+            print(f"Selesai uji, servo ditahan di pan {PAN0} | tilt {TILT0}. Ctrl+C untuk keluar (pulsa dimatikan).")
         else:
             pindah(a.pan, a.tilt, "<- ditahan. Ctrl+C untuk keluar.")
         while True:
