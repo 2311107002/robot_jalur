@@ -12,17 +12,13 @@ import time
 import config as C
 
 # =============================================================================================================
-#  SERVO HANYA DIGERAKKAN lemas.py. False = program robot TIDAK menyentuh servo sama sekali (tidak menggerakkan,
-#  tidak menyalakan, tidak mematikan): keadaan terakhir dari lemas.py dibiarkan. Daun / mark dibidik dengan memutar
-#  BADAN robot. True = servo digerakkan program lagi seperti dulu.
-#    python lemas.py manual = tahan di pan 115, tilt 180        python lemas.py = lemas
-SERVO_AKTIF = False
-# =============================================================================================================
-#  POSISI AWAL MANUAL — ditulis langsung di sini, TIDAK diambil dari PAN_RUMAH / TILT_RUMAH di config.py.
-#  Dipakai saat Raspberry Pi menyala (servo_default.py), saat SETIAP program mulai, setiap servo.rumah(), dan
-#  saat program selesai. Mau ganti posisi? Ubah dua angka ini saja.
-POSISI_PAN = 115
-POSISI_TILT = 180
+#  True  = servo digerakkan program (mengikuti daun / mark, lalu kembali ke posisi default).
+#  False = program robot TIDAK menyentuh servo sama sekali, hanya lemas.py. Daun dibidik dengan memutar BADAN robot.
+SERVO_AKTIF = True
+#  POSISI DEFAULT: dipakai saat Raspberry Pi menyala (servo_default.py), saat setiap program mulai dan selesai, dan
+#  setiap servo.rumah(). Angkanya dari PAN_RUMAH / TILT_RUMAH di config.py -> ubah di config.py saja.
+POSISI_PAN = C.PAN_RUMAH
+POSISI_TILT = C.TILT_RUMAH
 # =============================================================================================================
 
 PWM_ROOT = "/sys/class/pwm"
@@ -117,7 +113,7 @@ class ServoMati:
 
 
 def ke_posisi_awal(pan, tilt, ulang=2, jeda=0.3):
-    """Urutan manual: matikan pulsa 2x, lalu kirim pan 115 & tilt 170 2x (angka dari POSISI_PAN / POSISI_TILT).
+    """Matikan pulsa pan 2x, lalu kirim posisi default 2x (POSISI_PAN / POSISI_TILT).
     pan, tilt = objek HwPwmServo (atau ServoDummy)."""
     for _ in range(ulang):                        # 1) matikan pulsa pan, 2 kali
         pan.lepas()                               # tilt tidak dilepas: selalu ditahan di POSISI_TILT
@@ -133,6 +129,13 @@ def _batasi(v, batas):
     return max(min(batas), min(max(batas), v))
 
 
+def goyang_aman(gpio):
+    """Dua sudut untuk menggoyang servo di pin itu tanpa keluar dari batas config.py."""
+    rumah, batas = ((POSISI_TILT, C.TILT_BATAS) if gpio == C.SERVO_TILT_PIN else (POSISI_PAN, C.PAN_BATAS))
+    lain = _batasi(rumah + 10, batas)
+    return rumah, lain if lain != rumah else _batasi(rumah - 10, batas)
+
+
 class PanTilt:
     def __init__(self, dummy=False):
         self.mati = not SERVO_AKTIF and not dummy
@@ -141,7 +144,7 @@ class PanTilt:
             self.tilt = ServoMati(C.SERVO_TILT_PIN, POSISI_TILT)
             self.driver = "TIDAK DISENTUH (hanya lemas.py yang menggerakkan servo)"
             return
-        if not dummy:                             # perintah terminal lepas / lemas / p 115 / t 180 / ... (lemas.py)
+        if not dummy:                             # perintah terminal lepas / lemas / p 120 / t 40 / ... (lemas.py)
             try:
                 import lemas
                 lemas.perintah()
@@ -151,7 +154,7 @@ class PanTilt:
         self.pan = jenis(C.SERVO_PAN_PIN, POSISI_PAN)
         self.tilt = jenis(C.SERVO_TILT_PIN, POSISI_TILT)
         self.driver = "dummy (tidak bergerak)" if dummy else "PWM hardware"
-        ke_posisi_awal(self.pan, self.tilt)      # matikan pulsa 2x, lalu pan 115 / tilt 170 dikirim 2x
+        ke_posisi_awal(self.pan, self.tilt)      # matikan pulsa pan 2x, lalu posisi default 2x
 
     @property
     def sudut(self):
@@ -186,7 +189,7 @@ class PanTilt:
         self.pan.atur(self.pan.sudut)
 
     def close(self):
-        """Kembali ke posisi awal manual (pan 115 / tilt 170), tunggu servo sampai, lalu pan dilepas."""
+        """Kembali ke posisi default, tunggu servo sampai, lalu pan dilepas."""
         if self.mati:
             return
         self.rumah()
