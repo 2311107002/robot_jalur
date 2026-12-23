@@ -3,14 +3,14 @@ ROBOT DETEKSI DAUN BERJALUR — program utama.
 
   python main.py                      # jalan penuh, lihat di browser: http://<ip-pi>:8080 (tombol JEDA / LANJUT)
   python main.py --tunda 15           # tunggu 15 detik sebelum bergerak (waktu meletakkan robot di titik awal)
-  python main.py --tanpa-motor        # motor tidak bergerak (kamera, YOLO, servo, logika jalan) -> uji aman
-  python main.py --dummy              # motor & servo tidak bergerak
+  python main.py --tanpa-motor        # motor tidak bergerak (kamera, YOLO, logika jalan) -> uji aman
+  python main.py --dummy              # sama dengan --tanpa-motor
   python main.py --source video.mp4 --dummy    # uji dari file video
 
 Sebelum menjalankan: letakkan robot di TITIK AWAL jalur JALUR_MULAI (bawaan jalur 1 = titik tengah area),
 menghadap arah jalur itu (jalur 1 = ke "atas" gambar jalur). Ukur dulu kecepatan dengan kalibrasi_motor.py.
 Berhenti: Ctrl+C, tombol JEDA di browser, atau sudo systemctl stop robot (kalau dipasang otomatis).
-Motor berhenti dan servo kembali ke posisi default setiap kali program selesai (Ctrl+C, kill, SSH putus).
+Motor berhenti setiap kali program selesai (Ctrl+C, kill, SSH putus).
 """
 import argparse
 import csv
@@ -29,7 +29,6 @@ from kamera import Kamera
 from kolom import gambar_kolom
 from otak import Otak
 from pelacak import PelacakTemplate
-from servo import PanTilt
 
 HERE = Path(__file__).resolve().parent
 WARNA = {"daun": (40, 200, 40), "mark": (0, 0, 255), "Manusia": (255, 0, 200), "Object": (0, 165, 255)}
@@ -118,8 +117,8 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--stream", type=int, default=8080, metavar="PORT", help="port halaman browser (0 = mati)")
     ap.add_argument("--tunda", type=float, default=0, help="tunggu N detik (robot diam) sebelum mulai")
-    ap.add_argument("--tanpa-motor", action="store_true", help="motor tidak bergerak (servo & kamera tetap)")
-    ap.add_argument("--dummy", action="store_true", help="motor dan servo tidak bergerak")
+    ap.add_argument("--tanpa-motor", action="store_true", help="motor tidak bergerak (kamera tetap)")
+    ap.add_argument("--dummy", action="store_true", help="sama dengan --tanpa-motor")
     ap.add_argument("--source", default=None, help="file video untuk uji (default: webcam)")
     ap.add_argument("--tunggu-kamera", action="store_true", help="kamera gagal dibuka -> coba lagi tiap 3 detik")
     ap.add_argument("--log", default="log_robot.csv", help="'auto' = logs/robot_<tanggal_jam>.csv")
@@ -155,14 +154,13 @@ def main():
             print(f"{str(e).splitlines()[0]} -> coba lagi 3 detik", flush=True)
             time.sleep(3)
     motor = MotorDummy() if (a.dummy or a.tanpa_motor or a.source) else Motor()
-    servo = PanTilt(dummy=a.dummy or a.source is not None)
     gerak = Gerak(motor)
     jalur = Jalur()
     gerak.set_pose(*jalur.awal, jalur.arah)                  # robot diletakkan di titik awal jalur, menghadap jalur
-    otak = Otak(gerak, servo, jalur, latar, PelacakTemplate())
-    print(f"Kendali arah badan: {otak.pid.mode if otak.pid else 'TANPA'} (KENDALI_MODE = {C.KENDALI_MODE!r}); "
-          f"servo kamera tanpa sistem kendali", flush=True)
-    print(f"Motor: {motor.nama} | servo: {servo.driver} | jalur mulai {jalur.nomor} | area "
+    otak = Otak(gerak, jalur, latar, PelacakTemplate())
+    print(f"Kendali arah badan: {otak.pid.mode if otak.pid else 'TANPA'} (KENDALI_MODE = {C.KENDALI_MODE!r})",
+          flush=True)
+    print(f"Motor: {motor.nama} | jalur mulai {jalur.nomor} | area "
           f"{C.AREA_LEBAR_CM}x{C.AREA_TINGGI_CM} cm | kecepatan jelajah {C.SPEED_JELAJAH} ({C.JELAJAH_CM_S} cm/s)",
           flush=True)
     if kendali["jeda"]:
@@ -174,7 +172,7 @@ def main():
     logf = open(a.log, "w", newline="")
     log = csv.writer(logf)
     log.writerow(["t", "state", "jalur", "x", "y", "arah", "membawa", "muatan", "aksi", "kiri", "kanan",
-                  "n_daun", "n_mark", "n_manusia", "n_objek", "pan", "tilt", "fps",
+                  "n_daun", "n_mark", "n_manusia", "n_objek", "fps",
                   "kendali", "e_deg", "p", "i", "d", "w_deg_s", "u_motor", "dt", "status"])
     t0, t_frame_lama, fps, n, jeda_lama = time.monotonic(), 0.0, 0.0, 0, None
     try:
@@ -209,7 +207,6 @@ def main():
 
             x, y, th = gerak.pose()
             hs = otak.hasil or {}
-            pan, tilt = servo.sudut
             ms = latar.ms
             info = (f"{otak.state} | jalur {jalur.nomor} | {'MEMBAWA ' + str(otak.muatan) if otak.membawa else 'kosong'}"
                     f" | {fps:.0f} FPS | YOLO " + " ".join(f"{k} {v:.0f}" for k, v in ms.items()) + " ms")
@@ -218,7 +215,7 @@ def main():
             log.writerow([round(now - t0, 2), otak.state, jalur.nomor, round(x), round(y), round(th), int(otak.membawa),
                           otak.muatan, gerak.nama_aksi, *[round(v) for v in motor.perintah],
                           len(hs.get("daun", [])), len(hs.get("mark", [])), len(hs.get("Manusia", [])),
-                          len(hs.get("Object", [])), round(pan), round(tilt), round(fps, 1),
+                          len(hs.get("Object", [])), round(fps, 1),
                           *((k["mode"], round(k["e"], 2), round(k["p"], 2), round(k["i"], 2), round(k["d"], 2),
                              round(k["u"], 2), round(k["u_motor"], 2), round(k["dt"], 3))
                            if (k := otak.kendali_terakhir) else [""] * 8),
@@ -235,7 +232,6 @@ def main():
         gerak.close()
         motor.close()
         latar.close()
-        servo.close()
         kamera.close()
         logf.close()
         if stream:
