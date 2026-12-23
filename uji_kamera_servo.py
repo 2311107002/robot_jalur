@@ -5,7 +5,7 @@ Webcam + YOLO mendeteksi daun (atau mark), lalu servo pan-tilt mengikuti target 
 yang SAMA dengan robot (kolom.py):
   daun di kolom 1/5 -> pan langkah besar | kolom 2/4 -> pan langkah kecil | kolom 3 -> pan halus + tilt ke kotak tengah
   daun di kotak tengah -> TERKUNCI (servo diam)
-Tanpa sistem kendali (langkah tetap). Target hilang > HILANG_S detik -> servo kembali ke posisi awal (pan 115 / tilt 170).
+Tanpa sistem kendali (langkah tetap). Target hilang > HILANG_S detik -> servo kembali ke posisi default (config.py).
 
   python uji_kamera_servo.py                  # ikuti DAUN, lihat di browser: http://<ip-pi>:8080
   python uji_kamera_servo.py --target mark    # ikuti MARK
