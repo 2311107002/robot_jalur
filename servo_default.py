@@ -1,6 +1,6 @@
 """
-Bawa kedua servo kamera ke POSISI AWAL MANUAL (POSISI_PAN / POSISI_TILT di servo.py: pan 115, tilt 170).
-Urutan: matikan pulsa 2x, lalu kirim pan 115 & tilt 170 2x.
+Bawa kedua servo kamera ke POSISI DEFAULT (PAN_RUMAH / TILT_RUMAH di config.py).
+Urutan: matikan pulsa pan 2x, lalu kirim posisi default 2x.
 
   python3 servo_default.py              # sekali jalan: ke posisi default, pan dilepas, tilt tetap menahan kamera
   python3 servo_default.py --lepas      # ke posisi default, lalu KEDUA servo dilepas (dipakai saat Pi dimatikan)
@@ -25,7 +25,7 @@ def main():
     pan_d, tilt_d = float(POSISI_PAN), float(POSISI_TILT)
     pan = HwPwmServo(C.SERVO_PAN_PIN, pan_d)
     tilt = HwPwmServo(C.SERVO_TILT_PIN, tilt_d)
-    ke_posisi_awal(pan, tilt)                     # matikan pulsa 2x, lalu pan 115 / tilt 170 dikirim 2x
+    ke_posisi_awal(pan, tilt)                     # matikan pulsa pan 2x, lalu posisi default 2x
     print(f"servo default: pan {pan_d:.0f} (GPIO {C.SERVO_PAN_PIN}) | tilt {tilt_d:.0f} (GPIO {C.SERVO_TILT_PIN})",
           flush=True)
     time.sleep(1.2)
