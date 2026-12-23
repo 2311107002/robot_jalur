@@ -1,7 +1,7 @@
 """
 LEMAS — lepas (detach) dan gerakkan servo kamera secara manual, juga saat program robot sedang berjalan.
 Letakkan di folder robot_jalur. servo.py memanggil file ini, jadi perintah di bawah otomatis tersedia di semua
-program yang memakai PanTilt (main.py, uji_kamera_servo.py). Tidak perlu menempel apa pun.
+program yang memakai PanTilt (main.py). Tidak perlu menempel apa pun.
 
 Ketik di terminal SAAT PROGRAM BERJALAN, lalu Enter:
   lepas         servo dilepas 1 detik, lalu OTOMATIS kembali ke posisi (PAN_RUMAH / TILT_RUMAH di config.py),
@@ -175,7 +175,7 @@ def _jalankan_perintah(baris):
         if lemas_terus():
             print("  -> kedua servo LEMAS terus. Ketik lepas / p 120 / t 40 / rumah untuk menyalakan lagi.", flush=True)
     elif k in (["rumah"], ["ke", "rumah"]):
-        gerak_manual(float(C.PAN_RUMAH), float(C.TILT_RUMAH))
+        gerak_manual(float(S.POSISI_PAN), float(S.POSISI_TILT))
     elif k == ["auto"]:
         if len(_servo) == 2:
             gerak_manual(float(S.POSISI_PAN), float(S.POSISI_TILT))
@@ -273,7 +273,7 @@ def baca_argumen(arg):
     if mode == "lepas":
         pan, tilt = float(S.POSISI_PAN), float(S.POSISI_TILT)
     elif mode == "rumah":
-        pan, tilt = float(C.PAN_RUMAH), float(C.TILT_RUMAH)
+        pan, tilt = float(S.POSISI_PAN), float(S.POSISI_TILT)
     elif mode == "manual":
         angka = []
         while arg and not arg[0].endswith(".py") and len(angka) < 2:
