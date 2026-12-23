@@ -16,7 +16,7 @@ import config as C
 #  Dipakai saat Raspberry Pi menyala (servo_default.py), saat SETIAP program mulai, setiap servo.rumah(), dan
 #  saat program selesai. Mau ganti posisi? Ubah dua angka ini saja.
 POSISI_PAN = 115
-POSISI_TILT = 170
+POSISI_TILT = 180
 # =============================================================================================================
 
 PWM_ROOT = "/sys/class/pwm"
@@ -100,9 +100,8 @@ class ServoDummy:
 def ke_posisi_awal(pan, tilt, ulang=2, jeda=0.3):
     """Urutan manual: matikan pulsa 2x, lalu kirim pan 115 & tilt 170 2x (angka dari POSISI_PAN / POSISI_TILT).
     pan, tilt = objek HwPwmServo (atau ServoDummy)."""
-    for _ in range(ulang):                        # 1) matikan pulsa kedua servo, 2 kali
-        pan.lepas()
-        tilt.lepas()
+    for _ in range(ulang):                        # 1) matikan pulsa pan, 2 kali
+        pan.lepas()                               # tilt tidak dilepas: selalu ditahan di POSISI_TILT
         time.sleep(jeda)
     for _ in range(ulang):                        # 2) ketik posisi, 2 kali
         tilt.atur(POSISI_TILT)
@@ -117,6 +116,12 @@ def _batasi(v, batas):
 
 class PanTilt:
     def __init__(self, dummy=False):
+        if not dummy:                             # perintah terminal lepas / lemas / p 115 / t 180 / ... (lemas.py)
+            try:
+                import lemas
+                lemas.perintah()
+            except ImportError:
+                pass
         jenis = ServoDummy if dummy else HwPwmServo
         self.pan = jenis(C.SERVO_PAN_PIN, POSISI_PAN)
         self.tilt = jenis(C.SERVO_TILT_PIN, POSISI_TILT)
