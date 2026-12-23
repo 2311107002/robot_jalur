@@ -6,8 +6,8 @@ OTAK ROBOT (state machine)
     ├─ halangan (Manusia/Object) dekat di jalur depan ──► HINDAR ──► KEMBALI ke garis jalur ──► JALAN
     │     putar menjauh 30° sampai jalur depan BEBAS selama HINDAR_BEBAS_S, maju, lalu kembali ke garis
     │
-    ├─ daun terlihat ──► KUNCI (kamera diam: badan robot berputar sampai daun di kolom tengah)
-    │     ──► (daun jauh: maju dulu) ──► KERUK maju KERUK_S detik
+    ├─ daun terlihat ──► KUNCI (robot diam, servo 5 kolom membawa daun ke kotak tengah, langkah dihitung)
+    │     ──► servo kembali ke posisi default ──► PUTAR badan sebesar sudut pan ──► KERUK maju KERUK_S detik
     │     ──► MEMBAWA = True ──► KEMBALI ke garis jalur ──► JALAN  (boleh menyerok lagi sebelum ketemu mark)
     │
     └─ MEMBAWA dan mark terlihat ──► KUNCI mark ──► putar badan ──► DEKATI mark selangkah demi selangkah
@@ -20,21 +20,19 @@ import math
 import time
 
 import config as C
+from servo import POSISI_PAN, POSISI_TILT
 import gerak as G
 from jalur import arah_ke, beda_arah
 from kendali import buat_pengendali, ke_perintah
-from kolom import kolom_dari_x, kolom_tengah
+from kolom import kolom_dari_x, kolom_tengah, tentukan_langkah
 
 
-KUNCI_PUTAR_MAKS = 4           # target masih di samping setelah badan diputar sebanyak ini -> batal
-
-
-def jarak_lantai(cy, H):
-    """Perkiraan jarak mendatar (cm) ke benda di lantai yang tampak di baris cy, kamera datar.
+def jarak_lantai(cy, H, tunduk_deg=0.0):
+    """Perkiraan jarak mendatar (cm) ke benda di lantai yang tampak di baris cy, kamera menunduk tunduk_deg.
     None kalau di atas / dekat garis datar (terlalu jauh untuk diperkirakan)."""
     W = H * C.FRAME_W / C.FRAME_H
     f = math.hypot(W, H) / 2 / math.tan(math.radians(C.CAM_DFOV_DEG / 2))
-    sudut = math.degrees(math.atan((cy - H / 2) / f))     # derajat di bawah garis datar
+    sudut = tunduk_deg + math.degrees(math.atan((cy - H / 2) / f))     # derajat di bawah garis datar
     if sudut <= 1.0:
         return None
     return C.CAM_TINGGI_CM / math.tan(math.radians(sudut))
@@ -44,6 +42,11 @@ def sudut_x(cx, W, H):
     """Sudut mendatar (derajat) titik cx dari tengah gambar, + = kanan. Error untuk sistem kendali arah."""
     f = math.hypot(W, H) / 2 / math.tan(math.radians(C.CAM_DFOV_DEG / 2))
     return math.degrees(math.atan((cx - W / 2) / f))
+
+
+def tunduk_servo(tilt):
+    """Derajat kamera menunduk dari posisi default (TILT_RUMAH dianggap datar)."""
+    return (POSISI_TILT - tilt) if C.TILT_TAMBAH_KE_ATAS else (tilt - POSISI_TILT)
 
 
 def ada_coco(h):
@@ -66,22 +69,25 @@ def halangan_dekat(h):
 
 
 class Pengunci:
-    """Menentukan apakah daun / mark sudah di kolom tengah gambar (kamera diam, badan robot yang membidik).
+    """Servo pan-tilt membawa daun / mark ke kotak tengah (5 kolom, langkah tetap, tanpa P/PID).
     Template matching tiap frame + hasil YOLO latar memperbarui template (seperti tracking_daun)."""
 
-    def __init__(self, target, pelacak, t_segar, clock, pakai_template=True):
-        self.target, self.pelacak, self.clock = target, pelacak, clock
+    def __init__(self, target, servo, pelacak, t_segar, clock, pakai_template=True, petunjuk=None):
+        self.target, self.servo, self.pelacak, self.clock = target, servo, pelacak, clock
+        self.petunjuk = petunjuk              # (x_tengah, W) tempat target terakhir terlihat saat robot berjalan
+        self.cari_petunjuk = 0
         self.pakai_template = pakai_template  # False: tiap langkah menunggu YOLO segar (dipakai untuk mark)
         self.t_mulai = clock()
-        self.t_siap = t_segar                 # frame lebih tua dari ini diabaikan (robot masih bergerak)
+        self.t_siap = t_segar                 # frame lebih tua dari ini diabaikan (robot / servo masih bergerak)
         self.t_lihat = self.t_mulai
         self.stabil = 0
         self.yolo_gagal = 0
+        self.hitung = {"luar": 0, "dalam": 0, "halus": 0}
         self.ket, self.box, self.kolom = "menunggu deteksi segar", None, None
         pelacak.hentikan()
 
     def langkah(self, gray, t_frame, hasil):
-        """'proses' | 'terkunci' | 'samping' (target tidak di kolom tengah: badan harus berputar) | 'hilang'."""
+        """'proses' | 'terkunci' | 'batas' (daun di luar jangkauan servo) | 'hilang'."""
         now = self.clock()
         if now - self.t_mulai > C.KUNCI_MAKS_S:
             self.ket = "terlalu lama"
@@ -113,6 +119,16 @@ class Pengunci:
                 self.yolo_gagal += 1
                 if self.yolo_gagal >= 2:
                     self.pelacak.hentikan()
+                # belum pernah terlihat sejak berhenti: menoleh ke arah tempat target terakhir terlihat
+                if self.box is None and self.petunjuk and self.cari_petunjuk < 3:
+                    x, Wp = self.petunjuk
+                    if abs(x - Wp / 2) > Wp * 0.15:
+                        arah = (1 if x > Wp / 2 else -1) * (1 if C.PAN_TAMBAH_KE_KANAN else -1)
+                        if self.servo.geser(arah * C.LANGKAH_KOLOM_LUAR, 0):
+                            self.cari_petunjuk += 1
+                            self.t_siap = now + C.JEDA_SETELAH_GERAK_S
+                            self.t_lihat = now
+                            self.ket = f"mencari {self.target} ke arah terakhir terlihat ({self.cari_petunjuk}/3)"
         if box is None and self.pakai_template and self.pelacak.aktif and t_frame >= self.t_siap:
             box = self.pelacak.cari(gray)
         if box is None:
@@ -121,25 +137,42 @@ class Pengunci:
                 return "hilang"
             return "proses"
         self.t_lihat, self.box = now, box
-        self.kolom = kolom_dari_x((box[0] + box[2]) / 2, W, H)
-        if self.kolom != kolom_tengah():
-            self.ket = f"{self.target} di kolom {self.kolom}"
-            return "samping"
-        self.ket = "TERKUNCI di kolom tengah"
-        self.stabil += 1
-        return "terkunci" if self.stabil >= C.KUNCI_STABIL else "proses"
+        dpan, dtilt, self.ket, self.kolom, jenis = tentukan_langkah(box, W, H)
+        if getattr(self.servo, "mati", False) and jenis != "kunci":     # servo dimatikan: badan robot yang membidik
+            if self.kolom != kolom_tengah():
+                return "batas"
+            jenis, self.ket = "kunci", f"{self.target} di kolom tengah"
+        if jenis == "kunci":
+            self.stabil += 1
+            return "terkunci" if self.stabil >= C.KUNCI_STABIL else "proses"
+        self.stabil = 0
+        if self.servo.geser(dpan, dtilt):
+            self.hitung[jenis] += 1
+            self.t_siap = now + C.JEDA_SETELAH_GERAK_S
+            if not self.pakai_template:
+                self.box = None
+        elif dpan:                                                 # pan sudah di batas: badan robot harus berputar
+            return "batas"
+        else:                                                      # hanya tilt yang mentok: arah (pan) sudah lurus
+            self.ket = "TERKUNCI (tilt di batas)"
+            return "terkunci"
+        return "proses"
 
     def perkiraan_jarak(self, H):
-        """Jarak mendatar ke daun (cm) dari letak daun di gambar + tinggi kamera. None = tak diketahui."""
+        """Jarak mendatar ke daun (cm) dari sudut tilt + posisi daun di gambar + tinggi kamera. None = tak diketahui."""
         if self.box is None:
             return None
-        d = jarak_lantai((self.box[1] + self.box[3]) / 2, H)
+        d = jarak_lantai((self.box[1] + self.box[3]) / 2, H, tunduk_servo(self.servo.sudut[1]))
         return None if d is None else min(d, C.KERUK_JARAK_MAKS_CM)
+
+    def ringkasan(self):
+        h = self.hitung
+        return f"langkah kolom: luar x{h['luar']}, dalam x{h['dalam']}, halus x{h['halus']}"
 
 
 class Otak:
-    def __init__(self, gerak, jalur, latar, pelacak, clock=time.monotonic):
-        self.g, self.jalur, self.latar, self.pelacak = gerak, jalur, latar, pelacak
+    def __init__(self, gerak, servo, jalur, latar, pelacak, clock=time.monotonic):
+        self.g, self.servo, self.jalur, self.latar, self.pelacak = gerak, servo, jalur, latar, pelacak
         self.clock = clock
         self.membawa, self.muatan = False, 0
         self.total_keruk, self.total_buang = 0, 0
@@ -176,6 +209,7 @@ class Otak:
     # ---------------- JALAN / BELOK
     def _mulai_jalan(self):
         self.latar.mode = "jelajah"
+        self.servo.rumah()
         x, y, _ = self.g.pose()
         tempuh, sisa, simpang = self.jalur.posisi(x, y)
         if abs(simpang) > C.TOLERANSI_GARIS_CM and sisa > 5:      # terlalu jauh dari garis -> kembali dulu
@@ -212,8 +246,9 @@ class Otak:
         if not hasil.get("ms") or not any(k in hasil["ms"] for k in ("cari", "utama")):
             return False                          # hasil tanpa model daun/mark (mode aman)
         now = self.clock()
+        tunduk = tunduk_servo(self.servo.sudut[1])
         dekat = [d for d in hasil["daun"]
-                 if (jarak_lantai((d[2] + d[4]) / 2, hasil["H"]) or 1e9) <= C.DAUN_JARAK_MAKS_CM]
+                 if (jarak_lantai((d[2] + d[4]) / 2, hasil["H"], tunduk) or 1e9) <= C.DAUN_JARAK_MAKS_CM]
         self.konf_daun = self.konf_daun + 1 if (dekat and now >= self.abaikan_daun_sampai) else 0
         self.konf_mark = self.konf_mark + 1 if (self.membawa and hasil["mark"]) else 0
         daun_siap = self.konf_daun >= C.DAUN_KONFIRMASI
@@ -225,9 +260,12 @@ class Otak:
                 mark_siap = False
         if daun_siap or mark_siap:
             target = "daun" if daun_siap else "mark"
+            calon = dekat if daun_siap else hasil["mark"]
+            _, x1, y1, x2, y2 = max(calon, key=lambda k: (k[3] - k[1]) * (k[4] - k[2]))
             self.g.stop()
-            self.catat(f"{target} terlihat -> robot berhenti, badan mengunci {target}")
-            self._masuk("KUNCI", target=target)
+            alat = "badan robot" if getattr(self.servo, "mati", False) else "servo"
+            self.catat(f"{target} terlihat -> robot berhenti, {alat} mengunci {target}")
+            self._masuk("KUNCI", target=target, petunjuk=((x1 + x2) / 2, hasil["W"]))
             return True
         return False
 
@@ -250,6 +288,7 @@ class Otak:
     # ---------------- HINDAR
     def _mulai_hindar(self):
         self.latar.mode = "aman"
+        self.servo.rumah()
         if self.hindar_arah is None:            # halangan di kiri gambar -> menghindar ke kanan, dan sebaliknya
             x1, _, x2, _ = self.kw["kotak"]
             self.hindar_arah = 1 if (x1 + x2) / 2 < self.kw["W"] / 2 else -1
@@ -308,6 +347,7 @@ class Otak:
     # ---------------- KEMBALI ke garis jalur
     def _mulai_kembali(self):
         self.latar.mode = "jelajah"               # halangan + daun/mark tetap dicari saat kembali ke garis
+        self.servo.rumah()
         x, y, th = self.g.pose()
         tempuh, sisa, simpang = self.jalur.posisi(x, y)
         lihat = max(float(self.kw.get("lihat", C.KEMBALI_LIHAT_DEPAN_CM)), abs(simpang))
@@ -347,47 +387,60 @@ class Otak:
             self.hindar_arah = None
             self._masuk("JALAN")
 
-    # ---------------- KUNCI (putar badan) -> KERUK / DEKATI
+    # ---------------- KUNCI (servo) -> KERUK / DEKATI
     def _mulai_kunci(self):
         self.latar.mode = "kunci"
+        self.servo.rumah()
         self.kunci_ulang = self.kw.get("ulang", 0)
-        self.pengunci = Pengunci(self.kw["target"], self.pelacak,
-                                 self.clock() + C.JEDA_KAMERA_S, self.clock, self.kw["target"] == "daun")
+        self.pengunci = Pengunci(self.kw["target"], self.servo, self.pelacak,
+                                 self.clock() + C.JEDA_KAMERA_S, self.clock, self.kw["target"] == "daun",
+                                 petunjuk=self.kw.get("petunjuk"))
 
     def _kunci(self, hasil, gray, t_frame):
         target = self.kw["target"]
-        if self.g.sibuk:                          # putar badan setelah 'samping' sedang berjalan
+        if self.g.sibuk:                          # putar badan setelah 'batas' sedang berjalan
             self.status = f"KUNCI {target}: putar badan"
             return
-        if self.tahap == "putar_samping":          # selesai putar badan -> kunci ulang
+        if self.tahap == "putar_batas":            # selesai putar badan -> kunci ulang dari posisi default
             self.tahap = None
-            self.pengunci = Pengunci(target, self.pelacak,
+            self.pengunci = Pengunci(target, self.servo, self.pelacak,
                                      self.g.t_diam + C.JEDA_KAMERA_S, self.clock, target == "daun")
         hasil_ok = hasil if (hasil is not None and hasil.get("mode") == "kunci") else None
         st = self.pengunci.langkah(gray, t_frame, hasil_ok)
-        self.status = f"KUNCI {target}: {self.pengunci.ket}"
+        pan, tilt = self.servo.sudut
+        self.status = f"KUNCI {target}: {self.pengunci.ket} | pan {pan:.0f} tilt {tilt:.0f}"
         if st == "proses":
             return
+        sudut_badan = (pan - POSISI_PAN) * (1 if C.PAN_TAMBAH_KE_KANAN else -1)
+        servo_mati = getattr(self.servo, "mati", False)
+        if servo_mati and self.pengunci.box is not None:       # kamera diam: sudut dihitung dari letak di gambar
+            x1, _, x2, _ = self.pengunci.box
+            sudut_badan = sudut_x((x1 + x2) / 2, gray.shape[1], gray.shape[0])
         if st == "hilang":
             self.catat(f"KUNCI {target} batal ({self.pengunci.ket}) -> lanjut jalur")
+            self.servo.rumah()
             self._masuk("KEMBALI", lihat=C.KEMBALI_LIHAT_DEPAN_CM)
             return
-        x1, _, x2, _ = self.pengunci.box           # kamera diam: sudut putar dihitung dari letak target di gambar
-        sudut_badan = sudut_x((x1 + x2) / 2, gray.shape[1], gray.shape[0])
-        if st == "samping":
-            if self.kunci_ulang >= KUNCI_PUTAR_MAKS:
-                self.catat(f"{target} belum di tengah setelah {KUNCI_PUTAR_MAKS}x putar badan -> batal")
+        if st == "batas":
+            maks = 4 if servo_mati else 2
+            if self.kunci_ulang >= maks:
+                self.catat(f"{target} di luar jangkauan setelah {maks}x putar badan -> batal")
+                self.servo.rumah()
                 self._masuk("KEMBALI", lihat=C.KEMBALI_LIHAT_DEPAN_CM)
                 return
             self.kunci_ulang += 1
-            self.catat(f"{target} di samping -> putar badan {sudut_badan:+.0f}°, kunci ulang")
+            self.catat(f"{target} {'di samping' if servo_mati else 'di luar jangkauan servo'} "
+                       f"-> putar badan {sudut_badan:+.0f}°, kunci ulang")
+            self.servo.rumah()
             self.g.jalankan(G.diam(0.5), G.putar(sudut_badan), G.diam(C.PUTAR_JEDA_S))
-            self.tahap = "putar_samping"
+            self.tahap = "putar_batas"
             return
         # terkunci
         jarak = self.pengunci.perkiraan_jarak(gray.shape[0]) if target == "daun" else None
-        self.catat(f"{target} TERKUNCI di kolom tengah -> putar badan {sudut_badan:+.0f}°"
+        cara = "servo mati" if servo_mati else f"{self.pengunci.ringkasan()} -> pan {pan - POSISI_PAN:+.0f}°"
+        self.catat(f"{target} TERKUNCI: {cara} -> putar badan {sudut_badan:+.0f}°"
                    + (f", jarak ±{jarak:.0f} cm" if jarak else ""))
+        self.servo.rumah()
         aksi = [G.diam(0.5)]
         if abs(sudut_badan) >= 2:
             aksi += [G.putar(sudut_badan), G.diam(C.PUTAR_JEDA_S)]
