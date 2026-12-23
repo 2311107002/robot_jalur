@@ -1,17 +1,14 @@
 """
 LEMAS — lepas (detach) dan gerakkan servo kamera secara manual, juga saat program robot sedang berjalan.
-SEKARANG SERVO DIMATIKAN (SERVO_AKTIF = False di servo.py): program robot tidak menggerakkan servo dan perintah
-terminal di bawah tidak aktif. Yang tetap bisa: bagian HANYA SERVO, mis. python lemas.py manual
-
 Letakkan di folder robot_jalur. servo.py memanggil file ini, jadi perintah di bawah otomatis tersedia di semua
 program yang memakai PanTilt (main.py, uji_kamera_servo.py). Tidak perlu menempel apa pun.
 
 Ketik di terminal SAAT PROGRAM BERJALAN, lalu Enter:
-  lepas         servo dilepas 1 detik, lalu OTOMATIS kembali ke posisi (POSISI_PAN / POSISI_TILT di servo.py),
+  lepas         servo dilepas 1 detik, lalu OTOMATIS kembali ke posisi (PAN_RUMAH / TILT_RUMAH di config.py),
                 lalu program memakai servo lagi seperti biasa
   lemas         servo lemas TERUS sampai ada perintah lain
-  p 115         pan ke 115, ditahan        t 180     tilt ke 180, ditahan
-  p +5 | t -2   geser dari sudut terakhir  115 180   pan dan tilt sekaligus
+  p 120         pan ke 120, ditahan        t 50      tilt ke 50, ditahan
+  p +5 | t -2   geser dari sudut terakhir  120 40    pan dan tilt sekaligus
   rumah         ke PAN_RUMAH / TILT_RUMAH di config.py, ditahan
   auto          servo dikembalikan ke program (tanpa dilepas dulu)
   ?             tampilkan daftar ini
@@ -19,15 +16,15 @@ Setelah lemas / p / t / rumah, perintah servo dari program diabaikan sampai kamu
 
 HANYA SERVO (tanpa file):
   python lemas.py                        # kedua servo lemas
-  python lemas.py lepas                  # lepas 1 detik, lalu ke posisi servo.py dan ditahan
+  python lemas.py lepas                  # lepas 1 detik, lalu ke posisi default dan ditahan
   python lemas.py rumah                  # lepas 1 detik, lalu ke RUMAH (config.py) dan ditahan
-  python lemas.py manual                 # lepas 1 detik, lalu ke pan 115, tilt 180 dan ditahan
-  python lemas.py manual 100 175         # sudut lain
+  python lemas.py manual                 # lepas 1 detik, lalu ke posisi default dan ditahan
+  python lemas.py manual 100 50          # sudut lain
 
 LEMPAR FILE LEWAT SINI (pilihan milik file itu ditulis di belakangnya seperti biasa):
   python lemas.py main.py                # lepas -> posisi, lalu program memakai servo seperti biasa
   python lemas.py rumah main.py          # sama, posisi awalnya RUMAH
-  python lemas.py manual main.py         # sama, posisi awalnya pan 115, tilt 180
+  python lemas.py manual 120 50 main.py         # sama, posisi awalnya dari angka yang ditulis
   python lemas.py lemas main.py          # servo lemas terus selama program
 Dengan cara ini kedua servo selalu dilemaskan setelah file selesai (Ctrl+C, error, atau kill).
 
@@ -46,8 +43,8 @@ import config as C
 import servo as S
 
 # Sudut untuk "manual" kalau angkanya tidak ditulis
-MANUAL_PAN = 115
-MANUAL_TILT = 180
+MANUAL_PAN = C.PAN_RUMAH
+MANUAL_TILT = C.TILT_RUMAH
 LEPAS_S = 1.0                  # lama servo dilepas sebelum kembali ke posisi
 KECEPATAN = 60.0               # derajat/detik untuk p / t / rumah (sama dengan kalibrasi_servo.py)
 
@@ -176,7 +173,7 @@ def _jalankan_perintah(baris):
         _cek_blok_lama()
     elif k == ["lemas"]:
         if lemas_terus():
-            print("  -> kedua servo LEMAS terus. Ketik lepas / p 115 / t 180 / rumah untuk menyalakan lagi.", flush=True)
+            print("  -> kedua servo LEMAS terus. Ketik lepas / p 120 / t 40 / rumah untuk menyalakan lagi.", flush=True)
     elif k in (["rumah"], ["ke", "rumah"]):
         gerak_manual(float(C.PAN_RUMAH), float(C.TILT_RUMAH))
     elif k == ["auto"]:
@@ -215,7 +212,7 @@ def _baca_terminal():
             try:
                 _jalankan_perintah(teks)
             except ValueError:
-                print(f"  perintah tidak dikenal: {teks}   (contoh: lepas | lemas | p 115 | t 180 | 115 180 | rumah | auto)",
+                print(f"  perintah tidak dikenal: {teks}   (contoh: lepas | lemas | p 120 | t 50 | 120 40 | rumah | auto)",
                       flush=True)
             except OSError as e:
                 print(f"  GAGAL menulis ke servo: {e}", flush=True)
@@ -235,7 +232,7 @@ def perintah():
         return
     _status["terminal"] = True
     threading.Thread(target=_baca_terminal, daemon=True).start()
-    print("Perintah servo (ketik saat program berjalan): lepas | lemas | p 115 | t 180 | 115 180 | rumah | auto | ?",
+    print("Perintah servo (ketik saat program berjalan): lepas | lemas | p 120 | t 50 | 120 40 | rumah | auto | ?",
           flush=True)
 
 
@@ -286,7 +283,7 @@ def baca_argumen(arg):
                 break
             arg.pop(0)
         if len(angka) == 1:
-            raise SystemExit("Tulis dua angka: pan lalu tilt. Contoh: python lemas.py manual 115 180")
+            raise SystemExit("Tulis dua angka: pan lalu tilt. Contoh: python lemas.py manual 120 40")
         minta = angka or [float(MANUAL_PAN), float(MANUAL_TILT)]
         pan, tilt = S._batasi(minta[0], C.PAN_BATAS), S._batasi(minta[1], C.TILT_BATAS)
         if [pan, tilt] != minta:
