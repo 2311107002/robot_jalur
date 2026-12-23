@@ -34,6 +34,8 @@ import config as C
 import servo as servo_mod
 from servo import HwPwmServo, goyang_aman
 
+servo_mod.PAKSA_BATAS = False   # program ini mencari posisi & batas BARU, jadi batas lama tidak dipakai
+
 HERE = Path(__file__).resolve().parent
 KECEPATAN = 60.0               # derajat/detik untuk perintah angka
 status_layar = "mulai"
