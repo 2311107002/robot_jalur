@@ -14,13 +14,12 @@ import sys
 import time
 
 import config as C
-from servo import HwPwmServo, POSISI_PAN, POSISI_TILT, SERVO_AKTIF, ke_posisi_awal, matikan_pulsa
+from servo import HwPwmServo, POSISI_PAN, POSISI_TILT, SERVO_AKTIF, ke_posisi_awal
 
 
 def main():
     if not SERVO_AKTIF:
-        matikan_pulsa()
-        print("servo dimatikan (SERVO_AKTIF = False di servo.py), tidak digerakkan", flush=True)
+        print("servo tidak disentuh (SERVO_AKTIF = False di servo.py). Pakai: python lemas.py manual", flush=True)
         return
     lepas_semua = "--lepas" in sys.argv
     pan_d, tilt_d = float(POSISI_PAN), float(POSISI_TILT)
