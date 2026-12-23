@@ -32,10 +32,9 @@ from pathlib import Path
 
 import config as C
 import servo as servo_mod
-from servo import HwPwmServo
+from servo import HwPwmServo, goyang_aman
 
 HERE = Path(__file__).resolve().parent
-GOYANG = (160, 170)            # aman untuk pan (60..170) maupun tilt (160..180)
 KECEPATAN = 60.0               # derajat/detik untuk perintah angka
 status_layar = "mulai"
 
@@ -114,16 +113,17 @@ def tanya(teks, pilihan):
 # ---------------------------------------------------------------- langkah 1: kabel
 def langkah_kabel():
     print("\n=== LANGKAH 1: KABEL — servo mana di GPIO 12 dan GPIO 13? ===")
-    print(f"Tiap servo digoyang {GOYANG[0]} <-> {GOYANG[1]} derajat, servo lainnya mati.")
+    print("Tiap servo digoyang 10 derajat dari posisi default, servo lainnya mati.")
     jawab = {}
     for gpio in (12, 13):
         while True:
             matikan_semua()
             print(f"  menggoyang GPIO {gpio} ...")
-            s = HwPwmServo(gpio, GOYANG[0])
+            awal, ujung = goyang_aman(gpio)
+            s = HwPwmServo(gpio, awal)
             time.sleep(0.8)
             for _ in range(3):
-                for a in (GOYANG[1], GOYANG[0]):
+                for a in (ujung, awal):
                     s.atur(a)
                     time.sleep(0.7)
             s.lepas()
