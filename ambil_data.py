@@ -41,7 +41,7 @@ FOTO = DATA / "ketahanan_foto"
 JUMLAH_UJI = 10                     # percobaan tiap mode / variasi (sesuai tabel)
 KOMPUTASI_S = 60                    # lama pengukuran tiap keadaan robot (detik)
 RESOLUSI = [(320, 240), (640, 480), (160, 120)]                 # baris Resolusi kamera 1, 2, 3
-KECEPATAN = {"rendah": 30, "sedang": 50, "tinggi": 70}          # kecepatan menyerok untuk baris Kecepatan
+KECEPATAN = {"rendah": 10, "sedang": 20, "tinggi": 40}          # SPEED_DEKATI untuk baris Kecepatan
 FOTO_PER_UJI = 5                    # foto tiap percobaan untuk Precision / Recall
 BATAS_BERHASIL_CM = 10              # kendali: berhasil = sampai di target DAN simpangan akhir <= ini
 KENDALI_MAKS_S = 25                 # kendali: lebih lama dari ini -> gagal
@@ -57,9 +57,9 @@ VARIASI = {   # kode: (faktor, keterangan yang harus disiapkan, robot dijalankan
     "res2": ("Resolusi kamera", f"{RESOLUSI[1][0]} x {RESOLUSI[1][1]}, daun ±1 m", True),
     "res3": ("Resolusi kamera", f"{RESOLUSI[2][0]} x {RESOLUSI[2][1]}, daun ±1 m", True),
     "gangguan": ("Gangguan", "pasang gangguannya (mis. kipas angin), daun ±1 m", True),
-    "pwm_rendah": ("Kecepatan", f"kecepatan menyerok {KECEPATAN['rendah']}, daun ±1 m", True),
-    "pwm_sedang": ("Kecepatan", f"kecepatan menyerok {KECEPATAN['sedang']}, daun ±1 m", True),
-    "pwm_tinggi": ("Kecepatan", f"kecepatan menyerok {KECEPATAN['tinggi']}, daun ±1 m", True),
+    "pwm_rendah": ("Kecepatan", f"kecepatan mendekat {KECEPATAN['rendah']}, daun ±1 m", True),
+    "pwm_sedang": ("Kecepatan", f"kecepatan mendekat {KECEPATAN['sedang']}, daun ±1 m", True),
+    "pwm_tinggi": ("Kecepatan", f"kecepatan mendekat {KECEPATAN['tinggi']}, daun ±1 m", True),
 }
 KEADAAN = [("jelajah", "Menelusuri jalur"), ("kunci", "Mengunci target"), ("dekati", "Mendekati target"),
            ("aman", "Menghindar")]
@@ -542,9 +542,7 @@ def ketahanan(a):
         raise SystemExit("Variasi kecepatan harus dijalankan: fotonya diambil saat robot bergerak.")
     info_variasi(kode)
     if bergerak:
-        from gerak import cm_per_detik
-        v = cm_per_detik(KECEPATAN[kode[4:]])                    # jarak serok tetap sama, hanya kecepatannya berbeda
-        C.KERUK_S, C.KERUK_CM_S, C.SPEED_KERUK = C.KERUK_S * C.KERUK_CM_S / v, v, KECEPATAN[kode[4:]]
+        C.SPEED_DEKATI = KECEPATAN[kode[4:]]
     if kode.startswith("res"):
         C.FRAME_W, C.FRAME_H = RESOLUSI[int(kode[3]) - 1]
 
@@ -565,7 +563,7 @@ def ketahanan(a):
     g = Gerak(motor)
     servo = PanTilt()
     layar = Tampilan(kamera, a.stream)
-    print(f"\n{faktor.upper()} — {ket}\n{C.FRAME_W}x{C.FRAME_H}, kecepatan menyerok {C.SPEED_KERUK} selama {C.KERUK_S:.1f} s. Tiap percobaan: "
+    print(f"\n{faktor.upper()} — {ket}\n{C.FRAME_W}x{C.FRAME_H}, kecepatan mendekat {C.SPEED_DEKATI}. Tiap percobaan: "
           + ("robot menyerok sambil difoto." if bergerak else f"{FOTO_PER_UJI} foto" + (", lalu robot menyerok." if jalan else "."))
           + "\nGeser daun sedikit ke tempat lain tiap percobaan, jaraknya tetap. Jangan berdiri di depan kamera.\n")
     try:
