@@ -12,9 +12,10 @@ import time
 import config as C
 
 # =============================================================================================================
-#  SERVO DIMATIKAN. False = program robot TIDAK menggerakkan servo sama sekali: pulsa kedua pin dimatikan dan
-#  kamera diam. Daun / mark dibidik dengan memutar BADAN robot. True = servo dipakai lagi seperti dulu.
-#  Mengatur posisi kamera secara manual tetap bisa:  python lemas.py manual
+#  SERVO HANYA DIGERAKKAN lemas.py. False = program robot TIDAK menyentuh servo sama sekali (tidak menggerakkan,
+#  tidak menyalakan, tidak mematikan): keadaan terakhir dari lemas.py dibiarkan. Daun / mark dibidik dengan memutar
+#  BADAN robot. True = servo digerakkan program lagi seperti dulu.
+#    python lemas.py manual = tahan di pan 115, tilt 180        python lemas.py = lemas
 SERVO_AKTIF = False
 # =============================================================================================================
 #  POSISI AWAL MANUAL — ditulis langsung di sini, TIDAK diambil dari PAN_RUMAH / TILT_RUMAH di config.py.
@@ -115,15 +116,6 @@ class ServoMati:
         pass
 
 
-def matikan_pulsa():
-    """Matikan pulsa kedua kanal PWM servo (servo lemas). Tidak apa-apa kalau PWM belum pernah aktif."""
-    for p in glob.glob(f"{PWM_ROOT}/pwmchip*/pwm[01]/enable"):
-        try:
-            _tulis(p, 0)
-        except OSError as e:
-            print(f"PERINGATAN: pulsa servo tidak bisa dimatikan ({p}: {e})", flush=True)
-
-
 def ke_posisi_awal(pan, tilt, ulang=2, jeda=0.3):
     """Urutan manual: matikan pulsa 2x, lalu kirim pan 115 & tilt 170 2x (angka dari POSISI_PAN / POSISI_TILT).
     pan, tilt = objek HwPwmServo (atau ServoDummy)."""
@@ -145,10 +137,9 @@ class PanTilt:
     def __init__(self, dummy=False):
         self.mati = not SERVO_AKTIF and not dummy
         if self.mati:
-            matikan_pulsa()
             self.pan = ServoMati(C.SERVO_PAN_PIN, POSISI_PAN)
             self.tilt = ServoMati(C.SERVO_TILT_PIN, POSISI_TILT)
-            self.driver = "DIMATIKAN (SERVO_AKTIF = False di servo.py)"
+            self.driver = "TIDAK DISENTUH (hanya lemas.py yang menggerakkan servo)"
             return
         if not dummy:                             # perintah terminal lepas / lemas / p 115 / t 180 / ... (lemas.py)
             try:
@@ -197,7 +188,6 @@ class PanTilt:
     def close(self):
         """Kembali ke posisi awal manual (pan 115 / tilt 170), tunggu servo sampai, lalu pan dilepas."""
         if self.mati:
-            matikan_pulsa()
             return
         self.rumah()
         time.sleep(1.0)
