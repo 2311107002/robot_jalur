@@ -184,6 +184,8 @@ class Otak:
         self.pid = buat_pengendali()           # sistem kendali arah badan (None = TANPA)
         self.kendali_terakhir = None           # suku e, P, I, D, u frame ini (untuk log), None = tidak aktif
         self._kendali_aktif = False
+        self.t_frame_akhir = 0.0               # waktu frame dari hasil deteksi terakhir
+        self.g.syarat_langkah = self._sudah_lihat
         self._masuk("JALAN")
 
     # ---------------- bantuan
@@ -201,6 +203,13 @@ class Otak:
         {"JALAN": self._mulai_jalan, "BELOK": self._mulai_belok, "HINDAR": self._mulai_hindar,
          "KEMBALI": self._mulai_kembali, "KUNCI": self._mulai_kunci, "KERUK": self._mulai_keruk,
          "DEKATI": self._mulai_dekati, "BUANG": self._mulai_buang, "TUNGGU": lambda: None}[state]()
+
+    def _sudah_lihat(self):
+        """Dipakai gerak.py saat jalan-berhenti: boleh maju lagi? Harus sudah ada hasil YOLO dari gambar yang diam,
+        dan kalau baru sekali melihat daun / mark, tunggu dulu sampai pasti."""
+        if self.t_frame_akhir < self.g.t_diam + C.JEDA_KAMERA_S:
+            return False
+        return not (0 < self.konf_daun < C.DAUN_KONFIRMASI or 0 < self.konf_mark < C.MARK_KONFIRMASI)
 
     def _segar_sejak(self):
         """Waktu minimal frame yang boleh dipakai setelah robot berhenti."""
@@ -245,6 +254,8 @@ class Otak:
         True kalau robot berhenti untuk mengunci."""
         if not hasil.get("ms") or not any(k in hasil["ms"] for k in ("cari", "utama")):
             return False                          # hasil tanpa model daun/mark (mode aman)
+        if C.JELAJAH_BERHENTI_S > 0 and self.g.bergerak_pada(hasil["t_frame"]):
+            return False                          # gambar saat robot bergerak kabur -> tidak dihitung
         now = self.clock()
         tunduk = tunduk_servo(self.servo.sudut[1])
         dekat = [d for d in hasil["daun"]
@@ -668,6 +679,7 @@ class Otak:
     def update(self, hasil, gray, t_frame):
         if hasil is not None:
             self.hasil = hasil
+            self.t_frame_akhir = hasil["t_frame"]
         self._kendali_aktif = False
         s = self.state
         if s == "JALAN":
