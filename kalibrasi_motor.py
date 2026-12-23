@@ -327,8 +327,7 @@ class KalMotor:
         self.g.close()
         self.motor.close()
         if self.servo is not None:            # servo sudah lemas sejak awal -> pastikan tetap mati
-            self.servo.pan.lepas()
-            self.servo.tilt.lepas()
+            self.servo.pan.lepas()            # tilt tetap ditahan
 
 
 def interaktif(k):
@@ -419,9 +418,8 @@ def main():
     k = KalMotor(dummy=a.dummy, servo=servo)
     if servo is not None:                   # posisi awal sudah dikirim -> tunggu servo sampai, lalu MATIKAN pulsa
         time.sleep(1.0)
-        servo.pan.lepas()
-        servo.tilt.lepas()
-        print("Servo sudah di posisi awal, lalu DIMATIKAN (lemas) supaya tidak bergetar selama kalibrasi motor.",
+        servo.pan.lepas()                   # tilt tetap ditahan
+        print("Servo sudah di posisi awal. Pan DIMATIKAN (lemas), tilt tetap ditahan, selama kalibrasi motor.",
               flush=True)
     print(f"Motor: {k.motor.nama}. Robot di LANTAI, siap dengan meteran. Tombol STOP / perintah 's' menghentikan motor.",
           flush=True)
