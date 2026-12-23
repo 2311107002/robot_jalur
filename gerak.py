@@ -12,8 +12,19 @@ arah positif = berputar ke KANAN. x positif = kanan.
 import math
 import threading
 import time
+from collections import deque
 
 import config as C
+
+# JALAN - BERHENTI saat menjelajah: motor tidak bisa lebih pelan dari MOTOR_PWM_MIN (di bawah itu macet), jadi robot
+# maju sebentar, berhenti supaya kamera melihat gambar yang diam, lalu maju lagi. Berlaku untuk semua gerak "jelajah"
+# (jalur, kembali ke jalur, menghindar). Nilai bawaan ini dipakai kalau belum ada di config.py.
+for _k, _v in (("JELAJAH_MAJU_S", 0.3),        # lama tiap maju (detik)
+               ("JELAJAH_BERHENTI_S", 1.5),    # lama tiap berhenti (detik). 0 = jalan terus seperti dulu
+               ("JELAJAH_LANGKAH_CM", 6.0)):   # jarak NYATA satu kali maju (cm)  <-- UKUR: kalibrasi_motor -> langkah 10
+    if not hasattr(C, _k):
+        setattr(C, _k, _v)
+BERHENTI_MAKS_S = 5.0          # paling lama menunggu hasil YOLO sebelum maju lagi
 
 MODE = {   # mode -> (nama kecepatan, nama cm/s)
     "jelajah": ("SPEED_JELAJAH", "JELAJAH_CM_S"),
@@ -43,6 +54,10 @@ def maju_cm(cm, mode="jelajah"):
     """Aksi maju (cm > 0) / mundur (cm < 0) sejauh |cm|."""
     s, v = _kec(mode)
     arah = 1 if cm >= 0 else -1
+    if mode == "jelajah" and C.JELAJAH_BERHENTI_S > 0 and C.JELAJAH_MAJU_S > 0:      # maju - berhenti - maju ...
+        return {"nama": f"{'maju' if arah > 0 else 'mundur'} {abs(cm):.0f} cm ({mode})", "kiri": arah * s,
+                "kanan": arah * s, "durasi": 1e9, "v": arah * C.JELAJAH_LANGKAH_CM / C.JELAJAH_MAJU_S, "w": 0.0,
+                "langkah": True, "sisa": abs(float(cm)), "maju": False, "t_fase": None}
     return {"nama": f"{'maju' if arah > 0 else 'mundur'} {abs(cm):.0f} cm ({mode})", "kiri": arah * s,
             "kanan": arah * s, "durasi": abs(cm) / max(v, 0.1), "v": arah * v, "w": 0.0}
 
@@ -94,6 +109,9 @@ class Gerak:
         self._kick_sampai = 0.0
         self._out_lama = (0.0, 0.0)
         self.t_diam = clock()          # waktu terakhir motor berhenti (untuk deteksi yang "segar")
+        self.syarat_langkah = None     # fungsi -> True kalau kamera sudah cukup melihat (diisi otak.py)
+        self._t_mulai = None           # motor mulai bergerak pada waktu ini (None = sedang diam)
+        self._riwayat = deque(maxlen=20)   # (mulai, selesai) gerakan terakhir
         self._jalan = True
         self._thread = threading.Thread(target=self._loop, daemon=True)
         self._thread.start()
@@ -165,7 +183,34 @@ class Gerak:
         with self.lock:
             self.x, self.y, self.th = float(x), float(y), float(th)
 
+    def bergerak_pada(self, t):
+        """True kalau robot sedang bergerak (atau baru saja berhenti) pada waktu t -> gambar saat itu kabur."""
+        with self.lock:
+            if self._t_mulai is not None and t >= self._t_mulai:
+                return True
+            return any(a <= t <= b + 0.15 for a, b in self._riwayat)
+
     # ---------------- thread
+    def _langkah(self, now, lama):
+        """Satu putaran loop untuk aksi maju - berhenti. Mengembalikan lama (detik) robot bergerak di putaran ini."""
+        a = self.aksi
+        if a["t_fase"] is None:                                # langkah pertama langsung maju
+            a["maju"], a["t_fase"] = True, now + C.JELAJAH_MAJU_S * min(1.0, a["sisa"] / C.JELAJAH_LANGKAH_CM)
+            return 0.0
+        if a["maju"]:
+            gerak = min(lama, max(0.0, a["t_fase"] - (now - lama)))
+            a["sisa"] -= abs(a["v"]) * gerak
+            if now >= a["t_fase"]:
+                a["maju"], a["t_fase"] = False, now
+                if a["sisa"] <= 0.5:
+                    self.t_akhir = now                         # sampai -> aksi selesai
+            return gerak
+        diam = now - a["t_fase"]
+        cukup = self.syarat_langkah is None or self.syarat_langkah()
+        if diam >= C.JELAJAH_BERHENTI_S and (cukup or diam >= BERHENTI_MAKS_S):
+            a["t_fase"] = None
+        return 0.0
+
     def _kirim(self, kiri, kanan, boleh_kick=True):
         kiri, kanan = float(kiri), float(kanan)
         now = self.clock()
@@ -177,6 +222,11 @@ class Gerak:
             self._kick_sampai = now + C.MOTOR_KICK_S
         if (kiri, kanan) == (0.0, 0.0) and lama != (0.0, 0.0):
             self.t_diam = now
+            with self.lock:
+                self._riwayat.append((self._t_mulai if self._t_mulai is not None else now, now))
+                self._t_mulai = None
+        elif (kiri, kanan) != (0.0, 0.0) and lama == (0.0, 0.0):
+            self._t_mulai = now
         self._out_lama = (kiri, kanan)
         if now < self._kick_sampai and (kiri, kanan) != (0.0, 0.0):
             # kick: 100 % sebentar ke arah yang sama (melawan gesek statis), odometri tidak terpengaruh
@@ -194,7 +244,10 @@ class Gerak:
                 # odometri dari aksi yang berjalan
                 if aktif and langkah > 0:
                     a = self.aksi
-                    lama = min(langkah, max(0.0, self.t_akhir - (now - langkah)))
+                    if a.get("langkah"):
+                        lama = self._langkah(now, langkah)
+                    else:
+                        lama = min(langkah, max(0.0, self.t_akhir - (now - langkah)))
                     if lama > 0:
                         self.th = norm_sudut(self.th + a["w"] * lama)
                         r = math.radians(self.th)
@@ -209,6 +262,8 @@ class Gerak:
                         self.aksi = self.antre.pop(0)
                         self.t_akhir = now + self.aksi["durasi"]
                     out = (self.aksi["kiri"], self.aksi["kanan"]) if self.aksi else (0.0, 0.0)
+                    if self.aksi and self.aksi.get("langkah") and not self.aksi["maju"]:
+                        out = (0.0, 0.0)                       # sedang berhenti melihat
                 # putar di tempat (v = 0, w != 0): tanpa kick kecuali MOTOR_KICK_PUTAR (putar singkat jadi kebablasan)
                 kick = not (self.aksi and self.aksi.get("w") and not self.aksi.get("v")
                             and not getattr(C, "MOTOR_KICK_PUTAR", True))
