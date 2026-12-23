@@ -12,6 +12,11 @@ import time
 import config as C
 
 # =============================================================================================================
+#  SERVO DIMATIKAN. False = program robot TIDAK menggerakkan servo sama sekali: pulsa kedua pin dimatikan dan
+#  kamera diam. Daun / mark dibidik dengan memutar BADAN robot. True = servo dipakai lagi seperti dulu.
+#  Mengatur posisi kamera secara manual tetap bisa:  python lemas.py manual
+SERVO_AKTIF = False
+# =============================================================================================================
 #  POSISI AWAL MANUAL — ditulis langsung di sini, TIDAK diambil dari PAN_RUMAH / TILT_RUMAH di config.py.
 #  Dipakai saat Raspberry Pi menyala (servo_default.py), saat SETIAP program mulai, setiap servo.rumah(), dan
 #  saat program selesai. Mau ganti posisi? Ubah dua angka ini saja.
@@ -97,6 +102,28 @@ class ServoDummy:
         self.aktif = False
 
 
+class ServoMati:
+    """Servo dimatikan (SERVO_AKTIF = False): tidak menyentuh pin, sudut dianggap tetap di posisi awal."""
+
+    def __init__(self, gpio, sudut_awal):
+        self.sudut, self.aktif = float(sudut_awal), False
+
+    def atur(self, a):
+        pass
+
+    def lepas(self):
+        pass
+
+
+def matikan_pulsa():
+    """Matikan pulsa kedua kanal PWM servo (servo lemas). Tidak apa-apa kalau PWM belum pernah aktif."""
+    for p in glob.glob(f"{PWM_ROOT}/pwmchip*/pwm[01]/enable"):
+        try:
+            _tulis(p, 0)
+        except OSError as e:
+            print(f"PERINGATAN: pulsa servo tidak bisa dimatikan ({p}: {e})", flush=True)
+
+
 def ke_posisi_awal(pan, tilt, ulang=2, jeda=0.3):
     """Urutan manual: matikan pulsa 2x, lalu kirim pan 115 & tilt 170 2x (angka dari POSISI_PAN / POSISI_TILT).
     pan, tilt = objek HwPwmServo (atau ServoDummy)."""
@@ -116,6 +143,13 @@ def _batasi(v, batas):
 
 class PanTilt:
     def __init__(self, dummy=False):
+        self.mati = not SERVO_AKTIF and not dummy
+        if self.mati:
+            matikan_pulsa()
+            self.pan = ServoMati(C.SERVO_PAN_PIN, POSISI_PAN)
+            self.tilt = ServoMati(C.SERVO_TILT_PIN, POSISI_TILT)
+            self.driver = "DIMATIKAN (SERVO_AKTIF = False di servo.py)"
+            return
         if not dummy:                             # perintah terminal lepas / lemas / p 115 / t 180 / ... (lemas.py)
             try:
                 import lemas
@@ -162,6 +196,9 @@ class PanTilt:
 
     def close(self):
         """Kembali ke posisi awal manual (pan 115 / tilt 170), tunggu servo sampai, lalu pan dilepas."""
+        if self.mati:
+            matikan_pulsa()
+            return
         self.rumah()
         time.sleep(1.0)
         self.pan.lepas()                          # pan tidak menahan beban -> dilepas
