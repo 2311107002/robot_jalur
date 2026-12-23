@@ -159,7 +159,7 @@ class Kalibrasi:
         awal = {"pan": float(POSISI_PAN), "tilt": float(POSISI_TILT)}     # posisi awal manual dari servo.py
         jenis = ServoDummy if dummy else HwPwmServo
         self.servo = {"pan": jenis(C.SERVO_PAN_PIN, awal["pan"]), "tilt": jenis(C.SERVO_TILT_PIN, awal["tilt"])}
-        ke_posisi_awal(self.servo["pan"], self.servo["tilt"])           # matikan pulsa 2x, lalu 115 / 170 dikirim 2x
+        ke_posisi_awal(self.servo["pan"], self.servo["tilt"])           # matikan pulsa pan 2x, lalu posisi default 2x
         self.posisi = dict(awal)                   # sudut yang sudah dikirim ke servo
         self.tujuan = dict(awal)
         self.kecepatan = 60.0                      # derajat/detik
