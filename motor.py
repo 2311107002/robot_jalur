@@ -5,7 +5,7 @@ Driver motor L298N dari GPIO Raspberry Pi (4WD: 2 motor kiri paralel + 2 motor k
   MotorDummy()   -> sama, tanpa hardware (uji program / simulasi)
 
 Perintah kecepatan 1..100 dipetakan ke duty MOTOR_PWM_MIN..100 % (kompensasi zona mati motor TT + beban),
-lalu dikali MOTOR_SKALA_KIRI / KANAN (koreksi supaya jalan lurus).
+lalu duty-nya dikali MOTOR_SKALA_KIRI / KANAN (koreksi supaya jalan lurus).
 Jumper ENA/ENB di L298N harus DILEPAS (EN disambung ke GPIO). GPIO 9/10/11 = SPI: SPI harus mati.
 """
 import config as C
@@ -18,6 +18,16 @@ def ke_duty(v):
         return 0.0
     d = (C.MOTOR_PWM_MIN + (100.0 - C.MOTOR_PWM_MIN) * abs(v) / 100.0) / 100.0
     return d if v > 0 else -d
+
+
+def duty_kiri_kanan(kiri, kanan):
+    """Perintah kiri/kanan -> duty -1..1 setelah koreksi lurus MOTOR_SKALA_KIRI / KANAN.
+    Skala dikalikan ke DUTY, bukan ke perintah: di kecepatan rendah hampir semua duty berasal dari MOTOR_PWM_MIN,
+    jadi mengalikan perintah (cara lama) hampir tidak mengubah apa pun. Kalau hasilnya lebih dari 100 %, kedua sisi
+    dikecilkan bersama supaya perbandingannya tetap (berlaku juga untuk sentakan awal 100 %)."""
+    a, b = ke_duty(kiri) * C.MOTOR_SKALA_KIRI, ke_duty(kanan) * C.MOTOR_SKALA_KANAN
+    m = max(1.0, abs(a), abs(b))
+    return a / m, b / m
 
 
 class L298NSisi:
@@ -76,8 +86,9 @@ class Motor:
     def drive(self, kiri, kanan):
         """Perintah -100..100 tiap sisi (kompensasi zona mati + skala kiri/kanan)."""
         self.perintah = (float(kiri), float(kanan))
-        self.kiri.atur(ke_duty(kiri * C.MOTOR_SKALA_KIRI))
-        self.kanan.atur(ke_duty(kanan * C.MOTOR_SKALA_KANAN))
+        a, b = duty_kiri_kanan(kiri, kanan)
+        self.kiri.atur(a)
+        self.kanan.atur(b)
 
     def drive_duty(self, kiri, kanan):
         """Duty mentah -1..1 TANPA kompensasi & skala (untuk mencari MOTOR_PWM_MIN)."""
