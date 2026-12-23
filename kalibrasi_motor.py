@@ -1,28 +1,29 @@
 """
-KALIBRASI MOTOR: kecepatan saat MENJELAJAH, MENGERUK, MEMBUANG daun, dan BERPUTAR.
+KALIBRASI RUMAH DARI NOL — posisi rumah TIDAK dianggap benar dulu.
 
-  python kalibrasi_motor.py             # buka http://<ip-pi>:8080 di HP/laptop (bisa dibawa sambil mengikuti robot)
-  python kalibrasi_motor.py --dummy     # tanpa motor (cek halaman saja)
-  python kalibrasi_motor.py --stream 0  # hanya terminal
+Konsep rumah yang baru:
+  - Program mulai dengan KEDUA SERVO MATI (lemas). Tidak ada servo yang langsung disentak ke angka lama.
+  - Langkah 1  KABEL : tiap GPIO (12 dan 13) digoyang sendiri-sendiri, kamu jawab servo mana yang bergerak.
+                       -> SERVO_PAN_PIN / SERVO_TILT_PIN ditentukan dari jawabanmu, bukan dari tebakan.
+  - Langkah 2  TILT  : servo ATAS dinyalakan, kamu atur sampai kamera DATAR. Lalu dicek: sudut bertambah = naik/turun?
+  - Langkah 3  PAN   : servo BAWAH dinyalakan, kamu atur sampai kamera LURUS KE DEPAN. Lalu dicek: bertambah = kanan/kiri?
+  - Langkah 4  SIMPAN: semua hasil ditulis ke config.py (cadangan config.py.bak). Program lain (main.py,
+                       kalibrasi_motor.py, servo_default.py, ...) otomatis memakai rumah yang baru.
 
-Robot tidak punya encoder: jarak jalur dan sudut belok dihitung dari WAKTU x kecepatan terukur.
-Karena itu setiap kecepatan harus DIUKUR, dan diukur ULANG setiap kali angkanya diubah.
+  python kalibrasi_rumah.py                  # terminal saja
+  python kalibrasi_rumah.py --kamera         # + gambar kamera dengan garis silang di http://<ip-pi>:8080
+  python kalibrasi_rumah.py --lewati-kabel   # langkah 1 dilewati, pin diambil dari config.py
 
-Urutan yang disarankan (robot di LANTAI, rake terpasang, baterai penuh):
-  1. PWM MIN   : naikkan duty mentah sampai robot TEPAT mulai berjalan -> "jadikan PWM MIN"
-  2. LURUS     : "uji lurus"; melenceng ke kanan -> kecilkan skala KIRI (atau sebaliknya), ulangi
-  3. Tiap mode (jelajah / keruk / buang): atur kecepatan, "uji maju", lalu UKUR:
-       tandai posisi awal (depan roda), "jalankan ukur" (robot maju N detik), ukur jaraknya dengan meteran,
-       isi cm, "hitung" -> cm/detik
-  4. PUTAR     : atur kecepatan, "jalankan ukur putar" (N detik), ukur sudut putarnya (busur / tanda di lantai),
-       isi derajat, "hitung" -> derajat/detik. Cek dengan "uji putar 90°"
-  5. Keruk & buang: atur lama keruk (detik), jumlah & jarak maju-mundur, cek dengan "uji keruk" / "uji buang"
-  6. SIMPAN ke config.py (cadangan otomatis config.py.bak)
-Tombol STOP (atau Ctrl+C) menghentikan motor kapan saja.
-Servo kamera: saat program mulai dibawa ke posisi awal (pan 115 / tilt 170 di servo.py), lalu pulsanya DIMATIKAN
-(servo lemas, tidak bergetar / berisik) selama kalibrasi motor. --tanpa-servo = servo tidak disentuh sama sekali.
+Perintah saat mengatur satu servo:
+  +  / -          geser 1 derajat         ++ / --     geser 5 derajat
+  angka (mis 95)  pindah ke sudut itu (halus, 60 derajat/detik)
+  min / max       sudut sekarang = batas minimum / maksimum (boleh dilewati)
+  ok              posisi sekarang = RUMAH, lanjut      lepas  matikan pulsa servo ini     q  keluar tanpa simpan
+Ctrl+C kapan saja: kedua servo dimatikan (lemas), config.py tidak diubah.
+Jalankan saat tidak ada program robot lain:  sudo systemctl stop robot
 """
 import argparse
+import glob
 import re
 import signal
 import threading
@@ -30,15 +31,12 @@ import time
 from pathlib import Path
 
 import config as C
-import gerak as G
-from gerak import Gerak
+import servo as servo_mod
+from servo import HwPwmServo, goyang_aman
 
 HERE = Path(__file__).resolve().parent
-MODE = {"jelajah": ("SPEED_JELAJAH", "JELAJAH_CM_S"), "keruk": ("SPEED_KERUK", "KERUK_CM_S"),
-        "buang": ("SPEED_BUANG", "BUANG_CM_S")}
-KUNCI = ["SPEED_JELAJAH", "JELAJAH_CM_S", "SPEED_KERUK", "KERUK_CM_S", "SPEED_BUANG", "BUANG_CM_S",
-         "SPEED_PUTAR", "PUTAR_DERAJAT_S", "PUTAR_TUNDA_S", "MOTOR_PWM_MIN", "MOTOR_KICK_S", "MOTOR_SKALA_KIRI", "MOTOR_SKALA_KANAN",
-         "KERUK_S", "BUANG_ULANG", "BUANG_MAJU_CM", "BUANG_MUNDUR_AKHIR_CM"]
+KECEPATAN = 60.0               # derajat/detik untuk perintah angka
+status_layar = "mulai"
 
 
 def _berhenti_rapi(*_):
@@ -48,103 +46,184 @@ def _berhenti_rapi(*_):
 signal.signal(signal.SIGTERM, _berhenti_rapi)
 signal.signal(signal.SIGHUP, _berhenti_rapi)
 
-BANTUAN = """
-Perintah terminal (mode: j = jelajah, k = keruk, b = buang):
-  j 50 | k 60 | b 60 | p 75     atur kecepatan jelajah / keruk / buang / putar (0..100)
-  uji j [detik]                 maju sekian detik (bawaan 2) dengan kecepatan mode itu
-  mundur j [detik]              mundur
-  ukur j [detik]                maju untuk diukur (bawaan 3 s), lalu:  cm 45   -> cm/detik mode itu
-  ukurputar [detik]             putar kanan untuk diukur (bawaan 2 s), lalu:  deg 170   -> derajat/detik
-  kanan 90 | kiri 90            uji putar memakai derajat/detik sekarang, lalu:
-  dapat 45                      sudut yang BENAR-BENAR ditempuh -> PUTAR_TUNDA_S dikoreksi otomatis
-  tunda 0.15                    atur PUTAR_TUNDA_S manual (waktu motor mulai berputar)
-  lurus [detik]                 maju lurus (jelajah) untuk cek melenceng
-  skala 0.95 1.0                MOTOR_SKALA_KIRI KANAN
-  duty 50 [detik]               duty MENTAH % tanpa kompensasi (mencari PWM MIN), lalu:  pwmmin 50
-  kick 0.15                     MOTOR_KICK_S
-  keruk 3 | ujikeruk            lama keruk (detik) / uji keruk
-  buang 3 12 30 | ujibuang      ulang, cm tiap maju-mundur, cm mundur akhir / uji buang
-  hasil | simpan | stop (atau s) | ? bantuan | q keluar
-"""
 
-HALAMAN = """<!doctype html><html><head><meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1"><title>Kalibrasi Motor</title>
-<style>body{margin:0;background:#111;color:#ddd;font-family:sans-serif;text-align:center;padding-bottom:20px}
-#st{font-size:15px;margin:8px;min-height:1.3em}.b{background:#222;border-radius:10px;margin:8px auto;padding:8px;max-width:720px}
-input[type=range]{width:92%}input[type=number]{width:70px;font-size:16px}
-button{font-size:16px;padding:9px 12px;margin:3px;border:0;border-radius:8px;background:#37474f;color:#fff}
-.s{background:#2e7d32}.w{background:#c62828}h3{margin:4px 0}small{color:#9e9e9e}
-#stop{font-size:26px;padding:14px 60px;position:sticky;top:4px;z-index:9}</style></head><body>
-<button id="stop" class="w" onclick="cmd({aksi:'stop'})">STOP</button>
-<div id="st">menghubungkan...</div>
-<div id="mode"></div>
-<div class="b"><h3>PUTAR di tempat: kecepatan <span id="v_putar">-</span> <small id="u_putar"></small></h3>
-<input type="range" min="0" max="100" id="r_putar" oninput="kec('putar',this.value)"><br>
-<button onclick="cmd({aksi:'putar',deg:90})">uji putar kanan 90&deg;</button>
-<button onclick="cmd({aksi:'putar',deg:-90})">uji putar kiri 90&deg;</button><br>
-ukur: <input type="number" id="d_putar" value="2" step="0.5"> detik
-<button onclick="cmd({aksi:'ukur_putar',detik:+d_putar.value})">jalankan ukur putar</button><br>
-sudut terukur <input type="number" id="h_putar" placeholder="derajat">
-<button class="s" onclick="cmd({aksi:'hitung_putar',deg:+h_putar.value})">hitung &deg;/detik</button></div>
-<div class="b"><h3>LURUS (skala kiri / kanan)</h3>
-kiri <input type="number" id="sk" step="0.01" min="0.5" max="1"> kanan <input type="number" id="sn" step="0.01" min="0.5" max="1">
-<button onclick="cmd({aksi:'skala',kiri:+sk.value,kanan:+sn.value})">pakai</button>
-<button onclick="cmd({aksi:'uji',mode:'jelajah',detik:3})">uji lurus 3 s</button><br>
-<small>melenceng ke KANAN -> kecilkan KIRI; melenceng ke KIRI -> kecilkan KANAN</small></div>
-<div class="b"><h3>PWM MIN (duty mentah tanpa kompensasi): <span id="v_duty">50</span> %</h3>
-<input type="range" min="0" max="100" value="50" id="r_duty" oninput="v_duty.textContent=this.value"><br>
-<button onclick="cmd({aksi:'duty',duty:+r_duty.value,detik:1})">uji 1 s</button>
-<button class="s" onclick="cmd({aksi:'pwmmin',nilai:+r_duty.value})">jadikan PWM MIN</button>
-<small id="u_pwm"></small><br>
-kick <input type="number" id="kick" step="0.05" min="0" max="0.5"> s
-<button onclick="cmd({aksi:'kick',nilai:+kick.value})">pakai</button></div>
-<div class="b"><h3>KERUK &amp; BUANG</h3>
-lama keruk <input type="number" id="ks" step="0.5"> s
-<button onclick="cmd({aksi:'set',kunci:'KERUK_S',nilai:+ks.value})">pakai</button>
-<button onclick="cmd({aksi:'uji_keruk'})">uji keruk</button><br>
-buang: <input type="number" id="bu" step="1"> x maju-mundur <input type="number" id="bc" step="1"> cm,
-mundur akhir <input type="number" id="bm" step="5"> cm
-<button onclick="cmd({aksi:'buang_set',ulang:+bu.value,cm:+bc.value,akhir:+bm.value})">pakai</button>
-<button onclick="cmd({aksi:'uji_buang'})">uji buang</button></div>
-<div class="b"><pre id="hs" style="text-align:left;font-size:13px;white-space:pre-wrap;margin:4px"></pre>
-<button class="s" onclick="if(confirm('Tulis hasil ke config.py?'))cmd({aksi:'simpan'})">SIMPAN ke config.py</button></div>
-<script>
-const M={jelajah:'MENJELAJAH (jalan di jalur)',keruk:'MENGERUK (menyerok daun)',buang:'MEMBUANG (maju-mundur di mark)'};
-let html='';for(const m in M){html+=`<div class="b"><h3>${M[m]}: kecepatan <span id="v_${m}">-</span> <small id="u_${m}"></small></h3>
-<input type="range" min="0" max="100" id="r_${m}" oninput="kec('${m}',this.value)"><br>
-<button onclick="cmd({aksi:'uji',mode:'${m}',detik:2})">uji maju 2 s</button>
-<button onclick="cmd({aksi:'uji',mode:'${m}',detik:2,mundur:true})">uji mundur 2 s</button><br>
-ukur: <input type="number" id="d_${m}" value="3" step="0.5"> detik
-<button onclick="cmd({aksi:'ukur',mode:'${m}',detik:+document.getElementById('d_${m}').value})">jalankan ukur</button><br>
-jarak terukur <input type="number" id="h_${m}" placeholder="cm">
-<button class="s" onclick="cmd({aksi:'hitung',mode:'${m}',cm:+document.getElementById('h_${m}').value})">hitung cm/detik</button></div>`}
-document.getElementById('mode').innerHTML=html;
-let sibuk=0,isi=0;
-function cmd(d){return fetch('/cmd',{method:'POST',body:JSON.stringify(d)}).then(r=>r.json()).then(tampil)}
-function kec(m,v){sibuk=Date.now();document.getElementById('v_'+m).textContent=v;cmd({aksi:'kecepatan',mode:m,nilai:+v})}
-function tampil(d){st.textContent=d.error?('ERROR: '+d.error):(d.pesan||d.status);let i=d.info;if(!i)return;
-  const h=i.hasil;
-  if(Date.now()-sibuk>800){for(const m of ['jelajah','keruk','buang','putar']){
-    const k=m=='putar'?'SPEED_PUTAR':'SPEED_'+m.toUpperCase();document.getElementById('r_'+m).value=h[k];
-    document.getElementById('v_'+m).textContent=h[k];}}
-  for(const m of ['jelajah','keruk','buang'])document.getElementById('u_'+m).textContent=
-    h[m.toUpperCase()+'_CM_S']+' cm/s'+(i.perlu_ukur.includes(m)?'  (UKUR ULANG!)':'');
-  u_putar.textContent=h.PUTAR_DERAJAT_S+' °/s'+(i.perlu_ukur.includes('putar')?'  (UKUR ULANG!)':'');
-  u_pwm.textContent='PWM MIN sekarang '+h.MOTOR_PWM_MIN+' %';
-  if(!isi){sk.value=h.MOTOR_SKALA_KIRI;sn.value=h.MOTOR_SKALA_KANAN;kick.value=h.MOTOR_KICK_S;ks.value=h.KERUK_S;
-    bu.value=h.BUANG_ULANG;bc.value=h.BUANG_MAJU_CM;bm.value=h.BUANG_MUNDUR_AKHIR_CM;isi=1;}
-  hs.textContent=Object.entries(h).map(([k,v])=>k+' = '+v).join('\\n');}
-setInterval(()=>fetch('/status').then(r=>r.json()).then(tampil).catch(()=>st.textContent='tidak terhubung'),600);
-</script></body></html>""".encode()
+class Keluar(Exception):
+    pass
+
+
+def matikan_semua():
+    """Pulsa SEMUA kanal PWM hardware dimatikan -> kedua servo lemas, tidak bergerak sendiri."""
+    for p in glob.glob(f"{servo_mod.PWM_ROOT}/pwmchip*/pwm[01]/enable"):
+        try:
+            with open(p, "w") as f:
+                f.write("0")
+        except OSError:
+            pass
+
+
+def pulsa_us(a):
+    return (C.SERVO_MIN_PULSE + (C.SERVO_MAX_PULSE - C.SERVO_MIN_PULSE) * a / 180.0) * 1e6
+
+
+def ke_halus(s, tujuan):
+    tujuan = max(0.0, min(180.0, float(tujuan)))
+    a = s.sudut
+    while abs(tujuan - a) > 0.01:
+        a += max(-1.0, min(1.0, tujuan - a))
+        s.atur(a)
+        time.sleep(1.0 / KECEPATAN)
+    return tujuan
+
+
+CONTOH = """
+    Contoh (tekan Enter setelah mengetik):
+      170        pindah ke sudut 170
+      +5  -10    tambah 5 / kurangi 10 derajat dari sudut sekarang ("+ 5", "-10 derajat" juga boleh)
+      +   -      1 derajat          ++  --   5 derajat
+      ok         posisi sekarang dipakai sebagai RUMAH"""
+
+
+def baca_perintah(j, sekarang):
+    """Teks bebas -> sudut tujuan, atau None. Menerima: 170, angka 170, ke 170, +20, + 20, -10 derajat, ++ 5, ++, -."""
+    t = j.lower()
+    for kata in ("derajat", "deg", "°", "angka", "sudut"):
+        t = t.replace(kata, " ")
+    t = re.sub(r"^\s*(tilt|pan|ke|t|p)\b", " ", t)
+    t = re.sub(r"\s+", "", t)
+    if t in ("+", "-", "++", "--"):
+        return sekarang + {"+": 1, "-": -1, "++": 5, "--": -5}[t]
+    m = re.fullmatch(r"([+-]{1,2})(\d+(?:\.\d+)?)", t)
+    if m:
+        return sekarang + (1 if m.group(1)[0] == "+" else -1) * float(m.group(2))
+    m = re.fullmatch(r"\d+(?:\.\d+)?", t)
+    if m:
+        return float(t)
+    return None
+
+
+def tanya(teks, pilihan):
+    while True:
+        j = input(teks).strip().lower()
+        if j == "q":
+            raise Keluar
+        if j in pilihan:
+            return j
+
+
+# ---------------------------------------------------------------- langkah 1: kabel
+def langkah_kabel():
+    print("\n=== LANGKAH 1: KABEL — servo mana di GPIO 12 dan GPIO 13? ===")
+    print("Tiap servo digoyang 10 derajat dari posisi default, servo lainnya mati.")
+    jawab = {}
+    for gpio in (12, 13):
+        while True:
+            matikan_semua()
+            print(f"  menggoyang GPIO {gpio} ...")
+            awal, ujung = goyang_aman(gpio)
+            s = HwPwmServo(gpio, awal)
+            time.sleep(0.8)
+            for _ in range(3):
+                for a in (ujung, awal):
+                    s.atur(a)
+                    time.sleep(0.7)
+            s.lepas()
+            j = tanya(f"  GPIO {gpio}: yang bergerak  b = servo BAWAH (geleng) | a = servo ATAS (angguk) | "
+                      "n = tidak ada | u = ulangi : ", ("b", "a", "n", "u"))
+            if j != "u":
+                jawab[gpio] = j
+                break
+    if sorted(jawab.values()) != ["a", "b"]:
+        raise SystemExit(f"\nJawaban: GPIO 12 -> {jawab[12]}, GPIO 13 -> {jawab[13]} (b = bawah, a = atas, n = tidak ada).\n"
+                         "Harus satu BAWAH dan satu ATAS. Servo yang tidak bergerak: periksa kabel sinyal, GND "
+                         "bersama dengan Pi, dan daya 5 V servo. config.py tidak diubah.")
+    bawah = next(g for g, j in jawab.items() if j == "b")
+    atas = next(g for g, j in jawab.items() if j == "a")
+    cocok = (bawah, atas) == (int(C.SERVO_PAN_PIN), int(C.SERVO_TILT_PIN))
+    print(f"  -> servo BAWAH (pan) = GPIO {bawah}, servo ATAS (tilt) = GPIO {atas}  "
+          + ("(sama dengan config.py)" if cocok else
+             f"(config.py lama: pan {C.SERVO_PAN_PIN}, tilt {C.SERVO_TILT_PIN} -> TERTUKAR, akan diperbaiki)"))
+    return bawah, atas
+
+
+# ---------------------------------------------------------------- langkah 2/3: satu servo
+def atur_satu(nama, gpio, mulai, petunjuk, kata_tambah):
+    """Atur satu servo sampai posisi rumah. Mengembalikan (servo, rumah, tambah_ke_positif, batas_min, batas_max)."""
+    global status_layar
+    print(f"\n=== {nama.upper()} (GPIO {gpio}) — {petunjuk} ===")
+    print(CONTOH)
+    print("      min / max  sudut sekarang = batas (boleh dilewati)   lepas  servo lemas   q  keluar   ?  bantuan")
+    s = HwPwmServo(gpio, mulai)
+    bmin = bmax = None
+    while True:
+        status_layar = f"{nama} {s.sudut:.0f} deg ({pulsa_us(s.sudut):.0f} us) - {petunjuk}"
+        j = input(f"  {nama} {s.sudut:5.1f} derajat ({pulsa_us(s.sudut):4.0f} us"
+                  f"{'' if s.aktif else ', LEMAS'}) > ").strip().lower()
+        try:
+            if j in ("min", "max"):
+                if j == "min":
+                    bmin = round(s.sudut)
+                else:
+                    bmax = round(s.sudut)
+                print(f"    batas {j} = {round(s.sudut)}")
+            elif j == "lepas":
+                s.lepas()
+            elif j == "ok":
+                if not s.aktif:
+                    print("    servo sedang lemas. Ketik + atau angka dulu supaya servo memegang posisinya.")
+                    continue
+                break
+            elif j == "q":
+                raise Keluar
+            elif j in ("?", "bantuan", "help"):
+                print(CONTOH)
+            elif j:
+                p = baca_perintah(j, s.sudut)
+                if p is None:
+                    print("    tidak dimengerti." + CONTOH)
+                    continue
+                tujuan = max(0.0, min(180.0, p))
+                if tujuan != p:
+                    print(f"    {p:.0f} di luar 0..180 -> dipakai {tujuan:.0f}")
+                if abs(tujuan - s.sudut) < 0.01:
+                    print(f"    servo sudah di {tujuan:.0f} (sudut servo hanya 0..180). Coba arah sebaliknya, mis. -10.")
+                ke_halus(s, tujuan)
+        except ValueError:
+            print("    angka tidak valid")
+    rumah = round(s.sudut)
+    # cek arah: geser 10 derajat menjauhi ujung, tanya ke mana kamera bergerak, kembali ke rumah
+    d = 10 if rumah <= 170 else -10
+    (k1, w1), (k2, w2) = kata_tambah                        # mis. ("ka", "kanan"), ("ki", "kiri")
+    while True:
+        print(f"  Cek arah: sudut {nama} diubah {rumah} -> {rumah + d}, perhatikan kamera...")
+        status_layar = f"cek arah {nama}: {rumah} -> {rumah + d}"
+        ke_halus(s, rumah + d)
+        time.sleep(0.6)
+        j = tanya(f"  Kamera bergerak ke mana? ({k1} = {w1}, {k2} = {w2}, u = ulangi) : ", (k1, k2, "u"))
+        ke_halus(s, rumah)
+        if j != "u":
+            break
+    ke_positif = (j == k1) == (d > 0)                      # True = sudut BERTAMBAH -> w1 (kanan / atas)
+    print(f"  -> rumah {nama} = {rumah}; sudut bertambah = {w1 if ke_positif else w2}")
+    return s, rumah, ke_positif, bmin, bmax
+
+
+def batas_akhir(nama, rumah, bmin, bmax, lama):
+    lo = bmin if bmin is not None else min(lama)
+    hi = bmax if bmax is not None else max(lama)
+    lo, hi = min(lo, hi), max(lo, hi)
+    if not lo <= rumah <= hi:
+        print(f"  CATATAN: rumah {nama} {rumah} di luar batas {lo}..{hi} -> batas diperlebar sampai {rumah}. "
+              "Periksa braket tidak membentur.")
+        lo, hi = min(lo, rumah), max(hi, rumah)
+    return [int(lo), int(hi)]
 
 
 def tulis_config(hasil):
-    """Ganti nilai di config.py, komentar di belakang baris dipertahankan. Cadangan: config.py.bak."""
     p = HERE / "config.py"
     s = p.read_text()
     (HERE / "config.py.bak").write_text(s)
     for k, v in hasil.items():
-        nilai = repr(round(v, 3)) if isinstance(v, float) else repr(v)
+        nilai = repr(tuple(v)) if isinstance(v, (list, tuple)) else repr(v)
         s, n = re.subn(rf"^({k}\s*=\s*)([^#\n]*?)(\s*(#.*)?)$", lambda m: m.group(1) + nilai + m.group(3), s,
                        count=1, flags=re.M)
         if not n:
@@ -157,298 +236,96 @@ def tulis_config(hasil):
             pass
 
 
-class KalMotor:
-    def __init__(self, dummy=False, servo=None):
-        from motor import Motor, MotorDummy
-        self.servo = servo                  # PanTilt atau None
-        self.motor = MotorDummy() if dummy else Motor()
-        self.g = Gerak(self.motor)
-        self.hasil = {k: getattr(C, k) for k in KUNCI}
-        self.perlu_ukur = set()
-        self.ukur = None                    # (mode, detik) ukur terakhir menunggu hasil meteran
-        self.ukur_putar = None
-        self._duty_timer = None
-
-    def _servo_default(self):
-        """Tidak melakukan apa-apa: servo sudah dibawa ke posisi awal lalu dimatikan saat program mulai
-        (servo yang menyala bergetar dan berisik selama kalibrasi motor)."""
+def kamera_latar(port, berhenti):
+    """Gambar kamera + garis silang di browser (membantu meluruskan). Gagal = program tetap jalan."""
+    try:
+        import cv2
+        from kamera import Kamera
+        from stream import MjpegStream
+        kam = Kamera(C.CAMERA_INDEX, C.FRAME_W, C.FRAME_H, C.CAMERA_FPS)
+        st = MjpegStream(port)
+    except Exception as e:
+        print(f"(kamera tidak bisa dibuka: {e} — lanjut tanpa gambar)")
         return
-
-    def _pakai(self, k, v):
-        """Nilai baru langsung dipakai uji berikutnya (config di memori), disimpan ke file saat SIMPAN."""
-        self.hasil[k] = v
-        setattr(C, k, v)
-
-    def stop(self):
-        if self._duty_timer:
-            self._duty_timer.cancel()
-        self.g.stop()
-        self.motor.drive(0, 0)
-        return "STOP"
-
-    # ---- perintah
-    def kecepatan(self, mode, v):
-        v = int(max(0, min(100, v)))
-        k = "SPEED_PUTAR" if mode == "putar" else MODE[mode][0]
-        if self.hasil[k] != v:
-            self._pakai(k, v)
-            self.perlu_ukur.add(mode)
-        return f"kecepatan {mode} = {v}" + ("  -> UKUR ULANG cm/s" if mode != "putar" else "  -> UKUR ULANG °/s")
-
-    def uji(self, mode, detik=2.0, mundur=False):
-        self._servo_default()
-        detik = max(0.2, min(5.0, float(detik)))
-        self.g.jalankan(G.maju_waktu(detik, mode, mundur=mundur))
-        return f"{'mundur' if mundur else 'maju'} {detik:.1f} s, kecepatan {mode} {self.hasil[MODE[mode][0]]}"
-
-    def mulai_ukur(self, mode, detik=3.0):
-        self._servo_default()
-        detik = max(1.0, min(10.0, float(detik)))
-        self.ukur = (mode, detik)
-        self.g.jalankan(G.maju_waktu(detik, mode))
-        return f"UKUR {mode}: maju {detik:.1f} s. Ukur jaraknya dengan meteran, lalu isi cm dan tekan hitung"
-
-    def hitung(self, mode, cm):
-        if not self.ukur or self.ukur[0] != mode:
-            raise ValueError(f"jalankan ukur {mode} dulu")
-        if cm <= 0:
-            raise ValueError("isi jarak (cm) lebih dari 0")
-        v = round(cm / self.ukur[1], 2)
-        self._pakai(MODE[mode][1], v)
-        self.perlu_ukur.discard(mode)
-        self.ukur = None
-        return f"{MODE[mode][1]} = {v} cm/detik (kecepatan {self.hasil[MODE[mode][0]]})"
-
-    def mulai_ukur_putar(self, detik=2.0):
-        self._servo_default()
-        detik = max(0.5, min(6.0, float(detik)))
-        self.ukur_putar = detik
-        s = float(self.hasil["SPEED_PUTAR"])
-        self.g.jalankan({"nama": f"ukur putar {detik:.1f} s", "kiri": s, "kanan": -s, "durasi": detik,
-                         "v": 0.0, "w": 0.0})
-        return f"UKUR PUTAR: putar kanan {detik:.1f} s. Ukur sudutnya, isi derajat, tekan hitung"
-
-    def hitung_putar(self, deg):
-        if not self.ukur_putar:
-            raise ValueError("jalankan ukur putar dulu")
-        if deg <= 0:
-            raise ValueError("isi sudut (derajat) lebih dari 0")
-        w = round(deg / self.ukur_putar, 1)
-        self._pakai("PUTAR_DERAJAT_S", w)
-        self.perlu_ukur.discard("putar")
-        self.ukur_putar = None
-        return f"PUTAR_DERAJAT_S = {w} derajat/detik (kecepatan {self.hasil['SPEED_PUTAR']})"
-
-    def putar(self, deg):
-        self._servo_default()
-        aksi = G.putar(float(deg))
-        self.g.jalankan(aksi)
-        self.putar_terakhir = abs(float(deg))
-        return (f"putar {deg:+.0f}° ({aksi['durasi']:.2f} s = {abs(deg):.0f}/{self.hasil['PUTAR_DERAJAT_S']} + tunda "
-                f"{self.hasil['PUTAR_TUNDA_S']} s). Ukur sudut sebenarnya lalu ketik:  dapat <derajat>")
-
-    def dapat(self, deg_nyata):
-        """Sudut putar sebenarnya dari perintah kanan/kiri terakhir -> PUTAR_TUNDA_S dikoreksi otomatis."""
-        if not getattr(self, "putar_terakhir", None):
-            raise ValueError("jalankan 'kanan 90' atau 'kiri 90' dulu")
-        kurang = self.putar_terakhir - float(deg_nyata)       # derajat yang kurang (+) atau kebablasan (-)
-        lama = float(self.hasil["PUTAR_TUNDA_S"])
-        baru = round(max(0.0, lama + kurang / max(float(self.hasil["PUTAR_DERAJAT_S"]), 1.0)), 3)
-        self._pakai("PUTAR_TUNDA_S", baru)
-        return (f"perintah {self.putar_terakhir:.0f}°, nyata {float(deg_nyata):.0f}° -> PUTAR_TUNDA_S {lama} -> {baru} s. "
-                "Ulangi 'kanan 90' untuk cek, lalu simpan")
-
-    def duty(self, persen, detik=1.0):
-        self._servo_default()
-        self.stop()
-        d = max(0.0, min(100.0, float(persen))) / 100.0
-        self.motor.drive_duty(d, d)
-        self._duty_timer = threading.Timer(max(0.2, min(3.0, float(detik))), lambda: self.motor.drive(0, 0))
-        self._duty_timer.start()
-        return f"duty mentah {persen:.0f} % selama {detik:.1f} s. Robot tepat mulai jalan? -> jadikan PWM MIN"
-
-    def uji_keruk(self):
-        self._servo_default()
-        self.g.jalankan(G.maju_waktu(self.hasil["KERUK_S"], "keruk"))
-        return f"keruk: maju {self.hasil['KERUK_S']} s kecepatan {self.hasil['SPEED_KERUK']} " \
-               f"(≈ {self.hasil['KERUK_S'] * self.hasil['KERUK_CM_S']:.0f} cm)"
-
-    def uji_buang(self):
-        self._servo_default()
-        aksi = []
-        for _ in range(int(self.hasil["BUANG_ULANG"])):
-            aksi += [G.maju_cm(self.hasil["BUANG_MAJU_CM"], "buang"), G.maju_cm(-self.hasil["BUANG_MAJU_CM"], "buang")]
-        aksi.append(G.maju_cm(-self.hasil["BUANG_MUNDUR_AKHIR_CM"], "buang"))
-        self.g.jalankan(*aksi)
-        return f"buang: {self.hasil['BUANG_ULANG']}x maju-mundur {self.hasil['BUANG_MAJU_CM']} cm, mundur " \
-               f"{self.hasil['BUANG_MUNDUR_AKHIR_CM']} cm"
-
-    def simpan(self):
-        tulis_config(self.hasil)
-        peringatan = f"  PERINGATAN: belum diukur ulang: {', '.join(sorted(self.perlu_ukur))}" if self.perlu_ukur else ""
-        return "config.py diperbarui (cadangan config.py.bak)." + peringatan
-
-    def info(self):
-        return {"hasil": self.hasil, "perlu_ukur": sorted(self.perlu_ukur)}
-
-    def status(self):
-        return f"motor: {self.g.nama_aksi} | perintah kiri {self.motor.perintah[0]:.0f}, kanan {self.motor.perintah[1]:.0f}"
-
-    def perintah_web(self, d):
-        a = d.get("aksi")
-        aksi = {
-            "stop": lambda: self.stop(),
-            "kecepatan": lambda: self.kecepatan(d["mode"], d["nilai"]),
-            "uji": lambda: self.uji(d["mode"], d.get("detik", 2), d.get("mundur", False)),
-            "ukur": lambda: self.mulai_ukur(d["mode"], d.get("detik", 3)),
-            "hitung": lambda: self.hitung(d["mode"], float(d.get("cm") or 0)),
-            "ukur_putar": lambda: self.mulai_ukur_putar(d.get("detik", 2)),
-            "hitung_putar": lambda: self.hitung_putar(float(d.get("deg") or 0)),
-            "putar": lambda: self.putar(d["deg"]),
-            "skala": lambda: (self._pakai("MOTOR_SKALA_KIRI", round(float(d["kiri"]), 3)),
-                              self._pakai("MOTOR_SKALA_KANAN", round(float(d["kanan"]), 3)),
-                              f"skala kiri {d['kiri']}, kanan {d['kanan']}")[-1],
-            "duty": lambda: self.duty(d["duty"], d.get("detik", 1)),
-            "pwmmin": lambda: (self._pakai("MOTOR_PWM_MIN", int(d["nilai"])), self.perlu_ukur.update(MODE),
-                               self.perlu_ukur.add("putar"), f"MOTOR_PWM_MIN = {int(d['nilai'])} % -> ukur ulang semua")[-1],
-            "kick": lambda: (self._pakai("MOTOR_KICK_S", round(float(d["nilai"]), 2)), f"kick {d['nilai']} s")[-1],
-            "set": lambda: (self._pakai(d["kunci"], float(d["nilai"])), f"{d['kunci']} = {d['nilai']}")[-1]
-            if d.get("kunci") in ("KERUK_S",) else "tidak boleh",
-            "buang_set": lambda: (self._pakai("BUANG_ULANG", int(d["ulang"])), self._pakai("BUANG_MAJU_CM", float(d["cm"])),
-                                  self._pakai("BUANG_MUNDUR_AKHIR_CM", float(d["akhir"])), "pengaturan buang dipakai")[-1],
-            "uji_keruk": lambda: self.uji_keruk(),
-            "uji_buang": lambda: self.uji_buang(),
-            "simpan": lambda: self.simpan(),
-        }.get(a)
-        return {"pesan": aksi()} if aksi else {}
-
-    def close(self):
-        self.stop()
-        self.g.close()
-        self.motor.close()
-        if self.servo is not None:            # servo sudah lemas sejak awal -> pastikan tetap mati
-            self.servo.pan.lepas()            # tilt tetap ditahan
-
-
-def interaktif(k):
-    print(BANTUAN)
-    kode = {"j": "jelajah", "k": "keruk", "b": "buang"}
-    while True:
-        try:
-            b = input(f"[{k.status()}] > ").strip().lower().split()
-        except EOFError:
-            break
-        if not b:
+    while not berhenti.is_set():
+        f = kam.read(timeout=1.0)
+        if f is None:
             continue
-        c, arg = b[0], b[1:]
-        try:
-            if c == "q":
-                break
-            elif c in ("s", "stop"):
-                print(" ", k.stop())
-            elif c == "?":
-                print(BANTUAN)
-            elif c in ("j", "k", "b") and arg:
-                print(" ", k.kecepatan(kode[c], float(arg[0])))
-            elif c == "p" and arg:
-                print(" ", k.kecepatan("putar", float(arg[0])))
-            elif c in ("uji", "mundur") and arg and arg[0] in kode:
-                print(" ", k.uji(kode[arg[0]], float(arg[1]) if len(arg) > 1 else 2.0, mundur=c == "mundur"))
-            elif c == "ukur" and arg and arg[0] in kode:
-                print(" ", k.mulai_ukur(kode[arg[0]], float(arg[1]) if len(arg) > 1 else 3.0))
-            elif c == "cm" and arg:
-                if not k.ukur:
-                    print("  jalankan 'ukur j|k|b' dulu")
-                else:
-                    print(" ", k.hitung(k.ukur[0], float(arg[0])))
-            elif c == "ukurputar":
-                print(" ", k.mulai_ukur_putar(float(arg[0]) if arg else 2.0))
-            elif c == "deg" and arg:
-                print(" ", k.hitung_putar(float(arg[0])))
-            elif c == "dapat" and arg:
-                print(" ", k.dapat(float(arg[0])))
-            elif c == "tunda" and arg:
-                k._pakai("PUTAR_TUNDA_S", max(0.0, float(arg[0])))
-                print(f"  PUTAR_TUNDA_S = {k.hasil['PUTAR_TUNDA_S']} s")
-            elif c in ("kanan", "kiri"):
-                print(" ", k.putar((1 if c == "kanan" else -1) * float(arg[0] if arg else 90)))
-            elif c == "lurus":
-                print(" ", k.uji("jelajah", float(arg[0]) if arg else 3.0))
-            elif c == "skala" and len(arg) == 2:
-                print(" ", k.perintah_web({"aksi": "skala", "kiri": arg[0], "kanan": arg[1]})["pesan"])
-            elif c == "duty" and arg:
-                print(" ", k.duty(float(arg[0]), float(arg[1]) if len(arg) > 1 else 1.0))
-            elif c == "pwmmin" and arg:
-                print(" ", k.perintah_web({"aksi": "pwmmin", "nilai": arg[0]})["pesan"])
-            elif c == "kick" and arg:
-                print(" ", k.perintah_web({"aksi": "kick", "nilai": arg[0]})["pesan"])
-            elif c == "keruk" and arg:
-                print(" ", k.perintah_web({"aksi": "set", "kunci": "KERUK_S", "nilai": arg[0]})["pesan"])
-            elif c == "ujikeruk":
-                print(" ", k.uji_keruk())
-            elif c == "buang" and len(arg) == 3:
-                print(" ", k.perintah_web({"aksi": "buang_set", "ulang": arg[0], "cm": arg[1], "akhir": arg[2]})["pesan"])
-            elif c == "ujibuang":
-                print(" ", k.uji_buang())
-            elif c == "hasil":
-                for kk, v in k.hasil.items():
-                    print(f"  {kk} = {v}")
-                if k.perlu_ukur:
-                    print("  belum diukur ulang:", ", ".join(sorted(k.perlu_ukur)))
-            elif c == "simpan":
-                print(" ", k.simpan())
-            else:
-                print("  perintah tidak dikenal, ketik ? untuk bantuan")
-        except (ValueError, KeyError, IndexError) as e:
-            print("  ", e)
+        f = cv2.resize(f, (640, int(640 * f.shape[0] / f.shape[1])))
+        h, w = f.shape[:2]
+        cv2.line(f, (w // 2, 0), (w // 2, h), (0, 0, 255), 1)
+        cv2.line(f, (0, h // 2), (w, h // 2), (0, 0, 255), 1)
+        cv2.circle(f, (w // 2, h // 2), 6, (0, 0, 255), 2)
+        cv2.rectangle(f, (0, 0), (w, 26), (0, 0, 0), -1)
+        cv2.putText(f, status_layar, (6, 18), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 255, 255), 1, cv2.LINE_AA)
+        st.status = status_layar
+        st.update(f)
+    kam.close()
+    st.close()
 
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--stream", type=int, default=8080, metavar="PORT", help="port halaman browser (0 = mati)")
-    ap.add_argument("--dummy", action="store_true", help="tanpa motor")
-    ap.add_argument("--tanpa-servo", action="store_true", help="servo kamera tidak disentuh")
+    ap.add_argument("--kamera", action="store_true", help="tampilkan kamera + garis silang di browser")
+    ap.add_argument("--port", type=int, default=8080)
+    ap.add_argument("--lewati-kabel", action="store_true", help="pakai SERVO_PAN_PIN / SERVO_TILT_PIN dari config.py")
     a = ap.parse_args()
-    servo = None
-    if not a.tanpa_servo:
-        from servo import PanTilt
-        servo = PanTilt(dummy=a.dummy)
-        from servo import POSISI_PAN, POSISI_TILT
-        print(f"Servo: {servo.driver}" if servo.mati else
-              f"Servo ke posisi awal manual: pan {POSISI_PAN} | tilt {POSISI_TILT} ({servo.driver})", flush=True)
-    k = KalMotor(dummy=a.dummy, servo=servo)
-    if servo is not None and not servo.mati:   # posisi awal sudah dikirim -> tunggu servo sampai, lalu MATIKAN pulsa
-        time.sleep(1.0)
-        servo.pan.lepas()                   # tilt tetap ditahan
-        print("Servo sudah di posisi awal. Pan DIMATIKAN (lemas), tilt tetap ditahan, selama kalibrasi motor.",
-              flush=True)
-    print(f"Motor: {k.motor.nama}. Robot di LANTAI, siap dengan meteran. Tombol STOP / perintah 's' menghentikan motor.",
-          flush=True)
-    stream = None
-    berhenti = threading.Event()
-    if a.stream:
-        from stream import MjpegStream
-        stream = MjpegStream(a.stream, halaman=HALAMAN, perintah=k.perintah_web, info=k.info)
 
-        def status_loop():
-            while not berhenti.is_set():
-                stream.status = k.status()
-                time.sleep(0.1)
-        threading.Thread(target=status_loop, daemon=True).start()
+    matikan_semua()
+    print("Kedua servo DIMATIKAN (lemas). Rumah lama di config.py: "
+          f"pan {C.PAN_RUMAH} (GPIO {C.SERVO_PAN_PIN}), tilt {C.TILT_RUMAH} (GPIO {C.SERVO_TILT_PIN}) — tidak dipakai "
+          "sampai kamu menyimpan hasil baru.")
+    berhenti = threading.Event()
+    if a.kamera:
+        threading.Thread(target=kamera_latar, args=(a.port, berhenti), daemon=True).start()
+
+    servo_pan = servo_tilt = None
+    selesai = False
     try:
-        interaktif(k)
-    except KeyboardInterrupt:
-        print()
+        if a.lewati_kabel:
+            bawah, atas = int(C.SERVO_PAN_PIN), int(C.SERVO_TILT_PIN)
+        else:
+            bawah, atas = langkah_kabel()
+
+        print("\nMulai dari sudut berapa? Enter = angka rumah lama. (Kalau ragu, pan mulai 90 aman.)")
+        t0 = input(f"  tilt mulai [{C.TILT_RUMAH}]: ").strip()
+        p0 = input(f"  pan  mulai [{C.PAN_RUMAH}]: ").strip()
+        t0 = float(t0) if t0 else float(C.TILT_RUMAH)
+        p0 = float(p0) if p0 else float(C.PAN_RUMAH)
+
+        servo_tilt, tilt_r, tilt_naik, tmin, tmax = atur_satu(
+            "tilt", atas, t0, "atur sampai kamera DATAR (tidak menunduk / mendongak)", (("a", "atas"), ("b", "bawah")))
+        servo_pan, pan_r, pan_kanan, pmin, pmax = atur_satu(
+            "pan", bawah, p0, "atur sampai kamera LURUS KE DEPAN", (("ka", "kanan"), ("ki", "kiri")))
+
+        hasil = {"SERVO_PAN_PIN": bawah, "SERVO_TILT_PIN": atas,
+                 "PAN_RUMAH": pan_r, "TILT_RUMAH": tilt_r,
+                 "PAN_BATAS": batas_akhir("pan", pan_r, pmin, pmax, C.PAN_BATAS),
+                 "TILT_BATAS": batas_akhir("tilt", tilt_r, tmin, tmax, C.TILT_BATAS),
+                 "PAN_TAMBAH_KE_KANAN": pan_kanan, "TILT_TAMBAH_KE_ATAS": tilt_naik}
+        lama = {k: getattr(C, k, None) for k in hasil}
+        print("\n=== LANGKAH 4: HASIL ===")
+        for k, v in hasil.items():
+            lv = list(lama[k]) if isinstance(lama[k], tuple) else lama[k]
+            print(f"  {k:20s} = {str(v):12s}" + ("" if lv == v else f"   (lama: {lama[k]})"))
+        if tanya("Simpan ke config.py? (y/n) : ", ("y", "n")) == "y":
+            tulis_config(hasil)
+            print("config.py diperbarui (cadangan: config.py.bak). Semua program memakai rumah baru mulai sekarang.")
+        else:
+            print("Tidak disimpan.")
+        selesai = True
+    except (KeyboardInterrupt, Keluar, EOFError):
+        print("\nKeluar tanpa menyimpan.")
     finally:
         berhenti.set()
-        k.close()
-        if stream:
-            stream.close()
-        print("Selesai, motor berhenti.")
+        if selesai and servo_pan is not None:
+            servo_pan.lepas()                     # sama seperti program lain: pan lemas, tilt tetap menahan kamera
+            print("Pan dilepas, tilt tetap menahan kamera di posisi rumah.")
+        else:
+            matikan_semua()
+            print("Kedua servo dimatikan (lemas).")
+        time.sleep(0.2)
 
 
 if __name__ == "__main__":
-    try:
-        main()
-    except RuntimeError as e:
-        raise SystemExit(f"\nERROR: {e}")
+    main()
