@@ -2,13 +2,13 @@
 CEK KABEL SERVO: servo mana yang benar-benar tersambung ke GPIO 12 dan GPIO 13?
 
 Kecurigaan: kabel servo BAWAH (pan, geleng) dan ATAS (tilt, angguk) tertukar dibanding config.py.
-Kalau tertukar, servo pan menerima sudut "rumah" milik tilt (180 = ujung) -> langsung menghadap kiri/kanan
+Kalau tertukar, servo pan menerima sudut "rumah" milik tilt -> langsung menghadap kiri/kanan
 mentok, bergetar dan berdengung, dan perintah "p" malah menggerakkan servo tilt.
 
 Cara kerja (aman untuk kedua servo):
-  1. Pulsa GPIO 13 dimatikan, servo di GPIO 12 digoyang 160 <-> 170 derajat 3x  -> kamu jawab servo mana yang bergerak
-  2. Pulsa GPIO 12 dimatikan, servo di GPIO 13 digoyang 160 <-> 170 derajat 3x  -> kamu jawab lagi
-     (160..170 ada di dalam batas pan 60..170 DAN batas tilt 160..180, jadi tidak ada braket yang membentur)
+  1. Pulsa GPIO 13 dimatikan, servo di GPIO 12 digoyang 10 derajat 3x  -> kamu jawab servo mana yang bergerak
+  2. Pulsa GPIO 12 dimatikan, servo di GPIO 13 digoyang 10 derajat 3x  -> kamu jawab lagi
+     (sekitar posisi default di config.py, di dalam PAN_BATAS / TILT_BATAS)
   3. Program membandingkan jawabanmu dengan config.py, menampilkan nilai servo di config.py proyek lain
      (misalnya tracking_daun) dan, kalau tertukar, menawarkan menukar SERVO_PAN_PIN / SERVO_TILT_PIN di config.py.
 
@@ -22,22 +22,21 @@ import time
 from pathlib import Path
 
 import config as C
-from servo import HwPwmServo
+from servo import HwPwmServo, goyang_aman
 
 HERE = Path(__file__).resolve().parent
-GOYANG = (160, 170)
 
 
 def goyang(gpio, lain):
-    """Matikan pulsa servo di `lain`, goyang servo di `gpio`. Servo dibiarkan menyala di 165."""
+    """Matikan pulsa servo di `lain`, goyang servo di `gpio`. Servo dibiarkan menyala di posisi default."""
     lain.lepas()
-    s = HwPwmServo(gpio, GOYANG[0])
+    awal, ujung = goyang_aman(gpio)
+    s = HwPwmServo(gpio, awal)
     time.sleep(0.8)
     for _ in range(3):
-        for a in (GOYANG[1], GOYANG[0]):
+        for a in (ujung, awal):
             s.atur(a)
             time.sleep(0.7)
-    s.atur(sum(GOYANG) / 2)
     return s
 
 
@@ -100,9 +99,9 @@ def main():
     pan_pin, tilt_pin = int(C.SERVO_PAN_PIN), int(C.SERVO_TILT_PIN)
     print(f"config.py sekarang: SERVO_PAN_PIN = {pan_pin} (harus servo BAWAH), "
           f"SERVO_TILT_PIN = {tilt_pin} (harus servo ATAS)")
-    print(f"Tiap servo digoyang {GOYANG[0]} <-> {GOYANG[1]} derajat 3x. Perhatikan servo mana yang bergerak.\n")
-    s12 = HwPwmServo(pan_pin, sum(GOYANG) / 2)
-    s13 = HwPwmServo(tilt_pin, sum(GOYANG) / 2)
+    print("Tiap servo digoyang 10 derajat dari posisi default 3x. Perhatikan servo mana yang bergerak.\n")
+    s12 = HwPwmServo(pan_pin, goyang_aman(pan_pin)[0])
+    s13 = HwPwmServo(tilt_pin, goyang_aman(tilt_pin)[0])
     jawab = {}
     try:
         for gpio, lain_gpio in ((pan_pin, tilt_pin), (tilt_pin, pan_pin)):
