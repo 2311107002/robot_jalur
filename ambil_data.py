@@ -16,6 +16,7 @@ Lalu:  python olah_data.py                   # hitung semuanya dan isi hasil_per
 Pilihan tambahan:
   --nomor 3        ulangi percobaan nomor 3 (menggantikan data lama). kendali: tambahkan --mode P atau --mode PID
   --target daun    kendali: target yang didekati (bawaan mark)
+  --conf 0.15      kendali: keyakinan minimal target (bawaan 0.25). Turunkan kalau target tidak terlihat dari jauh
   --coco           kendali: COCO ikut dijalankan seperti di main.py (deteksi jadi lebih lambat). Bawaan: tanpa COCO
   --tanpa-jalan    ketahanan: hanya foto untuk Precision / Recall, robot tidak bergerak
 Program berhenti di tengah? Jalankan lagi perintah yang sama, percobaan dilanjutkan dari nomor yang belum ada.
@@ -28,8 +29,11 @@ import csv
 import json
 import math
 import os
+import select
+import shutil
 import signal
 import statistics
+import sys
 import threading
 import time
 from pathlib import Path
@@ -48,6 +52,7 @@ RESOLUSI = [(320, 240), (640, 480), (160, 120)]                 # baris Resolusi
 KECEPATAN = {"rendah": 10, "sedang": 20, "tinggi": 40}          # SPEED_DEKATI untuk baris Kecepatan
 FOTO_PER_UJI = 5                    # foto tiap percobaan untuk Precision / Recall
 BATAS_BERHASIL_CM = 10              # kendali: berhasil = sampai di target DAN simpangan akhir <= ini
+KENDALI_CONF = 0.25                 # kendali: keyakinan minimal target (lebih rendah dari config.py supaya terlihat dari jauh)
 KENDALI_MAKS_S = 25                 # kendali: lebih lama dari ini -> gagal
 KENDALI_HILANG_S = 4                # kendali: target tidak terlihat selama ini -> gagal
 
@@ -151,6 +156,7 @@ class Tampilan:
 
     def __init__(self, kamera, port):
         self.kamera, self.jalan, self.stream = kamera, True, None
+        self.kotak = None                                # (box, teks, waktu) target terakhir, digambar di browser
         if port:
             from stream import MjpegStream
             self.stream = MjpegStream(port)
@@ -158,6 +164,7 @@ class Tampilan:
             threading.Thread(target=self._loop, daemon=True).start()
 
     def _loop(self):
+        import cv2
         from kolom import gambar_kolom
         while self.jalan:
             if self.stream.ditonton:
@@ -165,6 +172,11 @@ class Tampilan:
                 if f is not None:
                     f = f.copy()
                     gambar_kolom(f)
+                    if self.kotak and time.monotonic() - self.kotak[2] < 2:
+                        x1, y1, x2, y2 = (int(v) for v in self.kotak[0])
+                        cv2.rectangle(f, (x1, y1), (x2, y2), (0, 0, 255), 2)
+                        cv2.putText(f, self.kotak[1], (max(0, x1), max(12, y1 - 4)), cv2.FONT_HERSHEY_SIMPLEX, 0.45,
+                                    (0, 0, 255), 1, cv2.LINE_AA)
                     self.stream.update(f)
             time.sleep(0.2)
 
@@ -312,6 +324,7 @@ def jalan_kendali(mode, target, latar, kamera, g, mode_yolo):
     pid = buat_pengendali(mode)
     latar.mode, log = mode_yolo, []
     dasar = C.SPEED_DEKATI
+    x_lama = None                                        # target yang sama diikuti terus, kotak salah di tempat lain diabaikan
 
     def deteksi(t_min, t_lama):
         f = kamera.read(lebih_baru_dari=t_lama)
@@ -330,7 +343,8 @@ def jalan_kendali(mode, target, latar, kamera, g, mode_yolo):
             break
         if time.monotonic() - t_siap > 10:
             return None, []
-    _, x1, _, x2, y2 = max(h[target], key=lambda k: k[4])
+    _, x1, _, x2, y2 = max(h[target])                        # keyakinan tertinggi
+    x_lama = (x1 + x2) / 2
     e_diam = sudut_x((x1 + x2) / 2, h["W"], h["H"])          # error awal, diukur sebelum robot bergerak
     if y2 >= C.MARK_Y_DEKAT * h["H"]:
         return {"alasan": "terlalu dekat"}, []
@@ -344,7 +358,8 @@ def jalan_kendali(mode, target, latar, kamera, g, mode_yolo):
             h, t_lama = deteksi(t0, t_lama)
             now = time.monotonic()
             if h and h[target]:
-                _, x1, y1, x2, y2 = max(h[target], key=lambda k: k[4])
+                _, x1, y1, x2, y2 = min(h[target], key=lambda k: abs((k[1] + k[3]) / 2 - x_lama))
+                x_lama = (x1 + x2) / 2
                 if y2 >= C.MARK_Y_DEKAT * h["H"]:
                     alasan = "sampai"
                 e = sudut_x((x1 + x2) / 2, h["W"], h["H"])
@@ -460,7 +475,7 @@ def tampil_kendali():
             if n in per[m]:
                 print(f"  {m} {n} | " + " ".join(f"{t:.2f}:{e:.1f}" for t, e in deret_error(m, per[m][n])))
     b = data[-1]
-    print(f"  pengaturan | target {b['target']}, kecepatan {b['kecepatan']}, COCO {'ya' if b['yolo'] == 'dekati' else 'tidak'}, "
+    print(f"  pengaturan | target {b['target']}, kecepatan {b['kecepatan']}, COCO {'ya' if b['yolo'] == 'dekati' else 'tidak'}, conf {b.get('conf', '-')}, "
           + ", ".join(f"{m} Kp {x['kp']} Ki {x['ki']} Kd {x['kd']}" for m in per for x in list(per[m].values())[-1:]))
     print("=" * len(garis))
     print("Untuk grafik: salin semua teks dari TABEL 4.4 sampai baris 'pengaturan', lalu kirim ke Claude.")
@@ -472,33 +487,60 @@ def tampil_kendali():
         print("Simpangan belum diisi: " + ", ".join(kosong))
 
 
-def cek_arah_kamera(target, latar, kamera, mode_yolo):
-    """Kamera harus menghadap lurus ke depan: error 0° harus berarti target tepat di depan robot."""
+def pantau(judul, target, latar, kamera, layar, mode_yolo, lurus=False):
+    """Status target tampil terus di satu baris terminal sampai kamu menekan Enter.
+    lurus=True: cek arah kamera (target harus di 0°). -> "ok" | "l" (lewati) | "k" (keluar)"""
     from otak import sudut_x
+    print(judul, flush=True)
+    latar.mode, t_lama, riwayat = mode_yolo, 0.0, []     # riwayat: 4 deteksi terakhir (None = tidak terlihat)
+    t0 = time.monotonic()
+    siap, saran = False, "tunggu sebentar, YOLO masih membaca gambar"
     while True:
-        j = input(f"CEK KAMERA: letakkan {target} TEPAT LURUS di depan robot, ±1,5 m. Enter = cek, l = lewati: ").strip().lower()
-        if j == "l":
-            return
-        latar.mode, sudut, t_lama, t0 = mode_yolo, [], 0.0, time.monotonic()
-        while len(sudut) < 3 and time.monotonic() - t0 < 12:
-            f = kamera.read(lebih_baru_dari=t_lama)
-            if f is None:
-                raise RuntimeError("frame kamera tidak datang")
-            t_lama = kamera.t
-            latar.kirim(f, t_lama)
-            h = latar.ambil()
-            if h and h["mode"] == mode_yolo and h["t_frame"] >= t0 and h[target]:
-                _, x1, _, x2, _ = max(h[target], key=lambda k: k[4])
-                sudut.append(sudut_x((x1 + x2) / 2, h["W"], h["H"]))
-        if len(sudut) < 3:
-            print(f"  {target} tidak terdeteksi. Cek gambar kamera di browser, cahaya, dan jaraknya.")
-            continue
-        e = statistics.median(sudut)
-        if abs(e) <= 2:
-            print(f"  Kamera lurus (selisih {koma(e, 1, True)}°).\n")
-            return
-        print(f"  Kamera miring: {target} terbaca {koma(abs(e), 1)}° di {'kanan' if e > 0 else 'kiri'}. "
-              f"Putar kamera sedikit ke {'kanan' if e > 0 else 'kiri'}, lalu cek lagi.")
+        f = kamera.read(lebih_baru_dari=t_lama)
+        if f is None:
+            raise RuntimeError("frame kamera tidak datang")
+        t_lama = kamera.t
+        latar.kirim(f, t_lama)
+        h = latar.ambil()
+        if h and h["mode"] == mode_yolo and h["t_frame"] >= t0:
+            b = max(h[target]) if h[target] else None
+            riwayat = (riwayat + [b and (sudut_x((b[1] + b[3]) / 2, h["W"], h["H"]), b[4] / h["H"], b[0])])[-4:]
+            if b:
+                layar.kotak = (b[1:], f"{target} {b[0]:.2f}", time.monotonic())
+            lihat = [r for r in riwayat if r]
+            if len(lihat) < min(2, len(riwayat)):
+                siap, teks = False, f"[BELUM] {target} TIDAK TERLIHAT -> dekatkan"
+                saran = f"{target} tidak terlihat kamera. Dekatkan {target} sedikit demi sedikit sampai muncul tulisan [SIAP]"
+            else:
+                e, y = statistics.median(r[0] for r in lihat), statistics.median(r[1] for r in lihat)
+                angka = f"arah {koma(e, 1, True)}° | tinggi {100 * y:.0f}% | yakin {koma(lihat[-1][2])}"
+                if lurus:
+                    siap = abs(e) <= 2
+                    sisi = "kanan" if e > 0 else "kiri"
+                    teks = f"[{'LURUS' if siap else 'MIRING'}] {angka}" + ("" if siap else f" -> putar kamera ke {sisi}")
+                    saran = f"kamera belum lurus. Putar kamera sedikit ke {sisi} sampai muncul tulisan [LURUS], atau ketik l untuk melewati"
+                elif y >= C.MARK_Y_DEKAT:
+                    siap, teks = False, f"[BELUM] {angka} -> TUNDUKKAN kamera / jauhkan"
+                    saran = (f"{target} terlalu bawah di gambar ({100 * y:.0f}%, harus di bawah {100 * C.MARK_Y_DEKAT:.0f}%), jadi robot "
+                             f"mengira sudah sampai. TUNDUKKAN kamera sedikit. Kalau {target} kurang dari 1 m, jauhkan juga")
+                else:
+                    siap = True
+                    teks = f"[SIAP] {angka}" + (" | lebih baik lebih jauh" if y >= 0.8 else
+                                                f" | geser {target} ke samping" if abs(e) < 4 else " -> tekan Enter")
+            lebar = max(30, shutil.get_terminal_size((80, 24)).columns - 3)
+            print("\r  " + teks[:lebar].ljust(lebar), end="", flush=True)
+        if select.select([sys.stdin], [], [], 0)[0]:
+            baris = sys.stdin.readline()
+            if not baris:
+                raise EOFError
+            j = baris.strip().lower()
+            if j == "k" or (j == "l" and lurus):
+                print()
+                return j
+            if siap:
+                print()
+                return "ok"
+            print(f"\n  BELUM BISA MULAI: {saran}.", flush=True)
 
 
 def kendali(a):
@@ -519,13 +561,14 @@ def kendali(a):
     mode_yolo = "dekati" if a.coco else "kunci"
     if not a.coco:
         C.COCO_MODEL = None
-    atur = {"target": a.target, "yolo": mode_yolo, "kecepatan": C.SPEED_DEKATI}
+    C.CONF_MARK = C.CONF_DAUN = a.conf                   # hanya untuk uji ini, config.py tidak berubah
+    atur = {"target": a.target, "yolo": mode_yolo, "kecepatan": C.SPEED_DEKATI, "conf": a.conf}
     penguat = {"P": (C.KP_BELOK_P, 0, 0), "PID": (C.KP_BELOK, C.KI_BELOK, C.KD_BELOK)}
     for b in baca_csv("kendali.csv"):
-        sama = all(str(b[k]) == str(v) for k, v in atur.items()) and "e_akhir" in b and \
+        sama = all(str(b.get(k)) == str(v) for k, v in atur.items()) and "e_akhir" in b and \
             tuple(float(b[k]) for k in ("kp", "ki", "kd")) == tuple(map(float, penguat[b["mode"]]))
         if not sama:
-            raise SystemExit("Data yang sudah ada diambil dengan pengaturan lain (target, COCO, kecepatan, atau Kp/Ki/Kd). "
+            raise SystemExit("Data yang sudah ada diambil dengan pengaturan lain (target, COCO, keyakinan, kecepatan, atau Kp/Ki/Kd). "
                              "P dan PID harus diuji dengan pengaturan yang sama.\n"
                              "Mulai dari nol: python ambil_data.py kendali --baru   (data lama disimpan, tidak dihapus)")
     from deteksi_latar import DeteksiLatar, Detektor
@@ -537,9 +580,13 @@ def kendali(a):
     print(f"""
 Siapkan di lantai (HARUS SAMA untuk semua percobaan, beri tanda lakban):
   - posisi dan arah awal robot
-  - {a.target} sekitar 150-200 cm di depan, digeser ±30 cm ke samping (supaya kendali punya error untuk dikoreksi)
+  - {a.target} di depan robot, sejauh mungkin selama masih [SIAP] (idealnya 150 cm), digeser ±30 cm ke samping
 Simpangan = jarak samping {a.target} ke garis tengah robot setelah berhenti (cm, selalu positif, diukur dengan penggaris).
 Berhasil = sampai di target dan simpangan paling banyak {BATAS_BERHASIL_CM} cm.
+
+Status {a.target} tampil terus di terminal. Atur posisi sampai muncul [SIAP], lalu tekan Enter.
+  arah   = sudut {a.target} dari depan robot (+ kanan, - kiri)
+  tinggi = letak bagian bawah {a.target} di gambar (0% atas, 100% bawah). Robot berhenti di {100 * C.MARK_Y_DEKAT:.0f}%.
 """)
     latar = DeteksiLatar(Detektor())
     kamera = Kamera(C.CAMERA_INDEX, C.FRAME_W, C.FRAME_H, C.CAMERA_FPS)
@@ -548,8 +595,10 @@ Berhasil = sampai di target dan simpangan paling banyak {BATAS_BERHASIL_CM} cm.
     layar = Tampilan(kamera, a.stream)
     try:
         layar.status("cek arah kamera")
-        cek_arah_kamera(a.target, latar, kamera, mode_yolo)
-        print(f"Sekarang letakkan {a.target} di tanda lakbannya (digeser ke samping).\n")
+        if pantau(f"CEK KAMERA: letakkan {a.target} TEPAT LURUS di depan robot. Enter = lanjut, l = lewati, k = keluar",
+                  a.target, latar, kamera, layar, mode_yolo, lurus=True) == "k":
+            return
+        print(f"\nSekarang geser {a.target} ±30 cm ke samping, lalu beri tanda lakban.\n")
         while True:
             data = baca_csv("kendali.csv")
             ada = {m: {int(b["nomor"]) for b in data if b["mode"] == m} for m in ("P", "PID")}
@@ -563,8 +612,8 @@ Berhasil = sampai di target dan simpangan paling banyak {BATAS_BERHASIL_CM} cm.
                     break
                 no, mode = kurang[0]                     # P dan PID bergantian: baterai melemah dirasakan keduanya
             layar.status(f"{mode} percobaan {no}")
-            j = input(f"[{mode} {no}/{JUMLAH_UJI_KENDALI}] Kembalikan robot ke tanda awal. Enter = mulai, k = keluar: ").strip().lower()
-            if j == "k":
+            if pantau(f"[{mode} {no}/{JUMLAH_UJI_KENDALI}] Kembalikan robot ke tanda awal. Enter = mulai, k = keluar",
+                      a.target, latar, kamera, layar, mode_yolo) == "k":
                 break
             time.sleep(1)
             try:
@@ -574,11 +623,10 @@ Berhasil = sampai di target dan simpangan paling banyak {BATAS_BERHASIL_CM} cm.
                 print("\n  Dihentikan, percobaan ini tidak disimpan.")
                 continue
             if r is None:
-                print(f"  {a.target} tidak terlihat. Percobaan tidak disimpan, cek kamera di browser.")
+                print(f"  {a.target} hilang dari kamera sebelum terbaca lagi. Percobaan tidak disimpan, ulangi.\n")
                 continue
             if not log:
-                print(f"  {a.target} sudah di tepi bawah gambar sebelum robot jalan. Robot tidak dijalankan: jauhkan {a.target} "
-                      "atau naikkan arah kamera.")
+                print(f"  {a.target} terlalu bawah di gambar, robot tidak dijalankan. Tundukkan kamera atau jauhkan {a.target}.\n")
                 continue
             print(f"  {r['alasan']} | RMSE {koma(r['rmse_deg'])}° | {koma(r['waktu_s'], 1)} s | error {koma(r['e_awal'], 1, True)}° -> "
                   f"{koma(r['e_akhir'], 1, True)}° | {r['n_deteksi']} deteksi")
@@ -885,6 +933,7 @@ def main():
     ap.add_argument("--target", choices=["mark", "daun"], default="mark")
     ap.add_argument("--coco", action="store_true", help="kendali: jalankan COCO juga, seperti di main.py")
     ap.add_argument("--tanpa-coco", action="store_true", help=argparse.SUPPRESS)      # sekarang sudah bawaan
+    ap.add_argument("--conf", type=float, default=KENDALI_CONF, help="kendali: keyakinan minimal target")
     ap.add_argument("--hasil", action="store_true", help="kendali: tampilkan hasil saja, robot tidak bergerak")
     ap.add_argument("--baru", action="store_true", help="kendali: mulai dari nol, data lama dipindah ke cadangan")
     ap.add_argument("--tanpa-jalan", action="store_true")
