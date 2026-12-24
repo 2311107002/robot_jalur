@@ -10,8 +10,8 @@ AMBIL DATA UNTUK LAPORAN — sesuai tabel di percobaan.xlsx. Semua hasil disimpa
   python ambil_data.py kendali --baru        # mulai dari nol (data lama dipindah ke folder cadangan, tidak dihapus)
   python ambil_data.py statistik             # tabel Analisis Statistik P dan PID, dihitung dari data kendali (robot tidak bergerak)
   python ambil_data.py ketahanan             # tabel Ketahanan: dipandu dari kondisi ke kondisi, 5 percobaan tiap kondisi
-  python ambil_data.py ketahanan redup       # langsung ke satu kondisi (acuan lambat cepat res2 res3 gangguan jarak100
-                                             # jarak200 redup)
+  python ambil_data.py ketahanan redup       # langsung ke satu kondisi (acuan lambat cepat gangguan jarak50 jarak100
+                                             # jarak200 redup res2 res3)
   python ambil_data.py ketahanan --hasil     # tampilkan lagi tabel, isi paragraf, dan data diagram batang
   python ambil_data.py ketahanan --baru      # mulai dari nol (data lama dipindah ke folder cadangan)
 Lalu:  python olah_data.py                   # hitung semuanya dan isi hasil_percobaan.xlsx
@@ -62,17 +62,19 @@ DEKAT_LANGKAH_MAKS = 8              # kendali: paling banyak sekian kali maju
 DEKAT_BESAR = 1.8                   # kendali: berhenti kalau target tampak sekian kali lebih lebar dari awal (50 cm -> ±28 cm)
 DEKAT_PUTAR_MAKS = 30               # kendali: putaran badan terbesar tiap langkah (derajat)
 
-_ACUAN = "cahaya terang, 1 daun 50 cm di depan kamera, tanpa gangguan"
+JARAK_ACUAN = 40                    # ketahanan: jarak daun di kondisi acuan (cm). Harus di jarak yang pasti terdeteksi
+_ACUAN = f"cahaya terang, 1 daun {JARAK_ACUAN} cm di depan kamera, tanpa gangguan"
 KONDISI = {   # kode: (nama, yang harus disiapkan, foto diam?, robot dijalankan?, foto bergerak?)
     "acuan": ("Kondisi acuan", _ACUAN, True, True, True),
     "lambat": ("Kecepatan rendah", _ACUAN, False, True, True),
     "cepat": ("Kecepatan tinggi", _ACUAN, False, True, True),
-    "res2": (f"Resolusi {RESOLUSI[1][0]} x {RESOLUSI[1][1]}", _ACUAN, True, True, False),
-    "res3": (f"Resolusi {RESOLUSI[2][0]} x {RESOLUSI[2][1]}", _ACUAN, True, True, False),
     "gangguan": ("Gangguan", "sama dengan acuan, tapi NYALAKAN gangguannya (misalnya kipas angin)", True, True, False),
+    "jarak50": ("Jarak 50 cm", "matikan gangguan, daun dipindah ke 50 cm di depan kamera", True, True, False),
     "jarak100": ("Jarak 1 m", "matikan gangguan, daun dipindah ke 1 m di depan kamera", True, True, False),
     "jarak200": ("Jarak 2 m", "daun dipindah ke 2 m. Robot TIDAK bergerak, hanya foto", True, False, False),
-    "redup": ("Cahaya redup", "daun kembali ke 50 cm, lampu DIREDUPKAN", True, True, False),
+    "redup": ("Cahaya redup", f"daun kembali ke {JARAK_ACUAN} cm, lampu DIREDUPKAN", True, True, False),
+    "res2": (f"Resolusi {RESOLUSI[1][0]} x {RESOLUSI[1][1]}", _ACUAN, True, True, False),
+    "res3": (f"Resolusi {RESOLUSI[2][0]} x {RESOLUSI[2][1]}", _ACUAN, True, True, False),
 }
 KEADAAN = [("jelajah", "Menelusuri jalur"), ("kunci", "Mengunci target"), ("dekati", "Mendekati target"),
            ("aman", "Menghindar")]
@@ -848,6 +850,43 @@ def statistik(a):
 
 
 # ------------------------------------------------------------------ 4. KETAHANAN (ROBUSTNESS)
+def pemakai_kamera():
+    """Program lain yang sedang memegang webcam: ['PID 123: python main.py', ...]"""
+    hasil = []
+    for p in Path("/proc").glob("[0-9]*"):
+        try:
+            if int(p.name) != os.getpid() and any(os.readlink(x).startswith("/dev/video") for x in (p / "fd").iterdir()):
+                hasil.append(f"PID {p.name}: " + (p / "cmdline").read_text().replace("\0", " ").strip())
+        except OSError:                                  # program sudah selesai, atau milik root
+            pass
+    return hasil
+
+
+def buka_kamera(w, h):
+    """Webcam kadang belum siap dibuka lagi sesaat setelah ditutup -> dicoba berulang.
+    None = tetap gagal dan kamu memilih melewati."""
+    from kamera import Kamera
+    while True:
+        for coba in range(5):
+            try:
+                return Kamera(C.CAMERA_INDEX, w, h, C.CAMERA_FPS)
+            except RuntimeError:
+                print(f"  Kamera belum bisa dibuka, dicoba lagi ({coba + 1}/5) ...", flush=True)
+                time.sleep(3)
+        print("  KAMERA TETAP TIDAK BISA DIBUKA.")
+        for x in pemakai_kamera():
+            print(f"    Sedang dipakai program lain -> {x}")
+        print("    1) Di terminal lain: sudo systemctl stop robot\n    2) Cabut kabel USB kamera, tunggu 5 detik, pasang lagi")
+        if input("  Enter = coba lagi, l = lewati: ").strip().lower() == "l":
+            return None
+
+
+def tutup_kamera(kamera):
+    with kamera.lock:                                    # jangan ditutup saat kamera sedang mengambil gambar
+        kamera.jalan = False
+        kamera.close()
+
+
 def tanya_jumlah(teks, maks, bawaan):
     """Bilangan bulat 0..maks. Enter = bawaan (None = harus diisi)."""
     while True:
@@ -902,7 +941,8 @@ def jalan_daun(latar, kamera, g, servo, kumpulkan):
                 if t_lama - t_maju <= batas:
                     foto.append(frame.copy())
             otak.update(latar.ambil(), cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY), t_lama)
-            latar.kirim(frame, t_lama)
+            if not (kumpulkan and otak.state == "KERUK"):    # saat menyerok YOLO istirahat, supaya fotonya lebih rapat
+                latar.kirim(frame, t_lama)
             if time.monotonic() - t0 > 60:
                 return False, "lebih dari 60 detik", []
     finally:
@@ -972,7 +1012,7 @@ def tampil_ketahanan():
     def pwm(v):
         return f"PWM {100 * ke_duty(v):.0f}%"
     isi = [("Pencahayaan", f"Terang ({lux('acuan')})", "acuan", "diam"), ("", f"Redup ({lux('redup')})", "redup", "diam"),
-           ("Jarak target", "50 cm", "acuan", "diam"), ("", "1 m", "jarak100", "diam"), ("", "2 m", "jarak200", "diam"),
+           ("Jarak target", f"{JARAK_ACUAN} cm", "acuan", "diam"), ("", "50 cm", "jarak50", "diam"), ("", "1 m", "jarak100", "diam"), ("", "2 m", "jarak200", "diam"),
            *(("Resolusi kamera" if not i else "", f"{w} x {h}", k, "diam")
              for i, ((w, h), k) in enumerate(zip(RESOLUSI, ("acuan", "res2", "res3")))),
            ("Gangguan", str(info.get("gangguan", "...")), "gangguan", "diam"),
@@ -993,7 +1033,7 @@ def tampil_ketahanan():
         print("| " + " | ".join(f"{v[:w]:<{w}}" for v, w in zip([faktor, nama] + nilai, lebar)) + " |")
         data.append(f"  {nama} | {' | '.join(nilai)} | TP {tp} FP {fp} FN {fn}")
     print(garis)
-    print("  Terang, 50 cm, dan resolusi pertama memakai percobaan yang sama (kondisi acuan). PWM sedang = foto bergerak acuan.\n"
+    print(f"  Terang, {JARAK_ACUAN} cm, dan resolusi pertama memakai percobaan yang sama (kondisi acuan). PWM sedang = foto bergerak acuan.\n"
           "  '-' di Precision = YOLO tidak menemukan kotak sama sekali.")
     print("\nISI PARAGRAF DI BAWAH GAMBAR 4.6")
     r = ["-" if recall[k, "diam"] is None else koma(recall[k, "diam"], 2) for k in ("acuan", "redup", "gangguan")]
@@ -1007,6 +1047,26 @@ def tampil_ketahanan():
     kurang = [f"{k} {len(per[k])}/{JUMLAH_UJI}" for k in KONDISI if len(per[k]) < JUMLAH_UJI]
     if kurang:
         print("Belum lengkap: " + ", ".join(kurang))
+
+
+def pindah_data_lama():
+    """Data pertama diambil dengan acuan 50 cm. Baris acuan menjadi baris 'Jarak 50 cm'; lambat / cepat harus diulang di
+    jarak acuan yang baru. Salinan data lama tetap disimpan."""
+    lama = baca_csv("ketahanan.csv")
+    if not lama or "tp_diam" not in lama[0] or all(b.get("jarak") for b in lama):
+        return
+    shutil.copy(DATA / "ketahanan.csv", DATA / time.strftime("ketahanan_50cm_%Y%m%d_%H%M%S.csv"))
+    baru = []
+    for b in lama:
+        if b.get("jarak") or b["kode"] not in ("acuan", "lambat", "cepat"):
+            baru.append({**b, "jarak": b.get("jarak") or "-"})
+        elif b["kode"] == "acuan":
+            baru.append({**b, "kode": "jarak50", "jarak": 50, "tp_gerak": "", "fp_gerak": "", "fn_gerak": ""})
+            for f in FOTO.glob(f"acuan_{int(b['nomor']):02d}_diam_*.jpg"):
+                f.rename(f.with_name(f.name.replace("acuan", "jarak50")))
+    tulis_csv("ketahanan.csv", baru)
+    print(f"Data acuan yang lama (50 cm) dipakai untuk baris 'Jarak 50 cm'. Acuan sekarang {JARAK_ACUAN} cm.\n"
+          "Kecepatan rendah dan tinggi diulang, supaya jaraknya sama dengan acuan.")
 
 
 def ketahanan(a):
@@ -1025,9 +1085,9 @@ def ketahanan(a):
             if (DATA / nama).exists():
                 os.replace(DATA / nama, cadangan / nama)
         print(f"Data lama dipindah ke {cadangan}")
+    pindah_data_lama()
     from deteksi_latar import DeteksiLatar, Detektor
     from gerak import Gerak, cm_per_detik
-    from kamera import Kamera
     from motor import Motor
     from servo import PanTilt
     C.COCO_MODEL = None                                  # hanya daun yang diuji
@@ -1037,8 +1097,12 @@ def ketahanan(a):
     asli = (C.FRAME_W, C.FRAME_H)
     det = Detektor()
     latar = DeteksiLatar(det)
-    C.FRAME_W, C.FRAME_H = RESOLUSI[0]
-    kamera = Kamera(C.CAMERA_INDEX, C.FRAME_W, C.FRAME_H, C.CAMERA_FPS)
+    per = hitung_ketahanan()                             # langsung dibuka di resolusi yang dibutuhkan pertama kali
+    awal = a.kode or next((k for k in KONDISI if len(per[k]) < JUMLAH_UJI), "acuan")
+    C.FRAME_W, C.FRAME_H = RESOLUSI[{"res2": 1, "res3": 2}.get(awal, 0)]
+    kamera = buka_kamera(C.FRAME_W, C.FRAME_H)
+    if kamera is None:
+        raise SystemExit("Kamera belum bisa dipakai. Data yang sudah tersimpan aman.")
     motor = Motor()
     g = Gerak(motor)
     servo = PanTilt()
@@ -1046,7 +1110,7 @@ def ketahanan(a):
     print(f"""
 KETAHANAN: {len(KONDISI)} kondisi x {JUMLAH_UJI} percobaan. Boleh berhenti kapan saja, nanti dilanjutkan dari yang belum ada.
   - Letakkan SATU daun saja. Pastikan daun terlihat OLEHMU di gambar browser, walaupun YOLO belum tentu menemukannya.
-  - Beri tanda lakban untuk posisi robot, 50 cm, 1 m, dan 2 m. Tiap percobaan putar atau ganti daunnya, jaraknya tetap.
+  - Beri tanda lakban untuk posisi robot, {JARAK_ACUAN} cm, 50 cm, 1 m, dan 2 m. Tiap percobaan putar atau ganti daunnya, jaraknya tetap.
   - Jangan cari posisi yang 'terdeteksi'. Tidak terdeteksi juga data.
   - Robot diam saat mendeteksi, lalu maju menyerok ±{jarak:.0f} cm. Kosongkan lantai di depannya.""")
     lewati = set()
@@ -1068,12 +1132,23 @@ KETAHANAN: {len(KONDISI)} kondisi x {JUMLAH_UJI} percobaan. Boleh berhenti kapan
             if (w, h) != (C.FRAME_W, C.FRAME_H):
                 layar.beku = kamera.read()                       # tampilan tidak membaca kamera selama diganti
                 time.sleep(0.8)
-                kamera.jalan = False
-                time.sleep(0.2)
-                kamera.close()
+                tutup_kamera(kamera)
+                time.sleep(2)
+                print(f"  Mengganti resolusi kamera ke {w} x {h} ...", flush=True)
+                baru = buka_kamera(w, h)
+                if baru is None:                                 # kembali ke resolusi awal untuk kondisi lain
+                    lewati.update(("res2", "res3"))
+                    w, h = RESOLUSI[0]
+                    baru = buka_kamera(w, h)
+                    if baru is None:
+                        raise SystemExit("Kamera belum bisa dipakai. Data yang sudah tersimpan aman.")
                 C.FRAME_W, C.FRAME_H = w, h
-                kamera = layar.kamera = Kamera(C.CAMERA_INDEX, w, h, C.CAMERA_FPS)
+                kamera = layar.kamera = baru
                 layar.beku = None
+                if kode in lewati:
+                    if a.kode:
+                        break
+                    continue
             f = kamera.read()
             if f is None or (f.shape[1], f.shape[0]) != (w, h):
                 print(f"  Kamera tidak bisa {w} x {h} (yang keluar: {'tidak ada' if f is None else f'{f.shape[1]} x {f.shape[0]}'}). "
@@ -1119,7 +1194,8 @@ KETAHANAN: {len(KONDISI)} kondisi x {JUMLAH_UJI} percobaan. Boleh berhenti kapan
                         alasan = "daun tidak terserok"
                 while latar.sibuk:                       # model dipakai bergantian dengan thread deteksi
                     time.sleep(0.05)
-                b = {"kode": kode, "nomor": no, "berhasil": berhasil, "keterangan": "" if berhasil == 1 else alasan}
+                b = {"kode": kode, "nomor": no, "jarak": {"jarak50": 50, "jarak100": 100, "jarak200": 200}.get(kode, JARAK_ACUAN),
+                     "berhasil": berhasil, "keterangan": "" if berhasil == 1 else alasan}
                 for jenis, foto in (("diam", diam), ("gerak", gerak)):
                     r = periksa_foto(kode, no, jenis, foto, det, layar) if foto else {"tp": "", "fp": "", "fn": ""}
                     b.update({f"{x}_{jenis}": v for x, v in r.items()})
