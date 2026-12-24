@@ -4,7 +4,10 @@ AMBIL DATA UNTUK LAPORAN — sesuai tabel di percobaan.xlsx. Semua hasil disimpa
   python ambil_data.py                       # lihat data apa saja yang sudah / belum diambil
   python ambil_data.py komputasi             # tabel Kinerja Komputasi (motor diam, otomatis, ±5 menit)
   python ambil_data.py gerak                 # tabel Kalibrasi gerak (robot maju, kamu ukur dengan meteran)
-  python ambil_data.py kendali               # tabel P dan PID: 10 percobaan P + 10 percobaan PID, bergantian
+  python ambil_data.py kendali               # tabel P dan PID: 5 percobaan P + 5 percobaan PID, bergantian.
+                                             # tabel, isi paragraf, dan data grafik tampil di terminal
+  python ambil_data.py kendali --hasil       # tampilkan lagi hasilnya (robot tidak bergerak)
+  python ambil_data.py kendali --baru        # mulai dari nol (data lama dipindah ke folder cadangan, tidak dihapus)
   python ambil_data.py ketahanan             # daftar variasi tabel Robustness
   python ambil_data.py ketahanan terang      # 10 percobaan untuk satu variasi
   python ambil_data.py anotasi               # tandai letak daun / mark yang SEBENARNYA di foto (di browser)
@@ -13,7 +16,7 @@ Lalu:  python olah_data.py                   # hitung semuanya dan isi hasil_per
 Pilihan tambahan:
   --nomor 3        ulangi percobaan nomor 3 (menggantikan data lama). kendali: tambahkan --mode P atau --mode PID
   --target daun    kendali: target yang didekati (bawaan mark)
-  --tanpa-coco     kendali: YOLO lebih cepat, COCO tidak dijalankan
+  --coco           kendali: COCO ikut dijalankan seperti di main.py (deteksi jadi lebih lambat). Bawaan: tanpa COCO
   --tanpa-jalan    ketahanan: hanya foto untuk Precision / Recall, robot tidak bergerak
 Program berhenti di tengah? Jalankan lagi perintah yang sama, percobaan dilanjutkan dari nomor yang belum ada.
 Ctrl+C saat robot bergerak = robot berhenti, percobaan itu tidak disimpan. Lihat kamera: http://<ip-pi>:8080
@@ -38,7 +41,8 @@ DATA = HERE / "data_laporan"
 FOTO = DATA / "ketahanan_foto"
 
 # ------------------------------------------------------------------ pengaturan percobaan (ubah SEBELUM mulai)
-JUMLAH_UJI = 10                     # percobaan tiap mode / variasi (sesuai tabel)
+JUMLAH_UJI = 10                     # ketahanan: percobaan tiap variasi
+JUMLAH_UJI_KENDALI = 5              # kendali: percobaan P dan percobaan PID, masing-masing sebanyak ini
 KOMPUTASI_S = 60                    # lama pengukuran tiap keadaan robot (detik)
 RESOLUSI = [(320, 240), (640, 480), (160, 120)]                 # baris Resolusi kamera 1, 2, 3
 KECEPATAN = {"rendah": 10, "sedang": 20, "tinggi": 40}          # SPEED_DEKATI untuk baris Kecepatan
@@ -326,6 +330,12 @@ def jalan_kendali(mode, target, latar, kamera, g, mode_yolo):
             break
         if time.monotonic() - t_siap > 10:
             return None, []
+    _, x1, _, x2, y2 = max(h[target], key=lambda k: k[4])
+    e_diam = sudut_x((x1 + x2) / 2, h["W"], h["H"])          # error awal, diukur sebelum robot bergerak
+    if y2 >= C.MARK_Y_DEKAT * h["H"]:
+        return {"alasan": "terlalu dekat"}, []
+    print(f"  {'t (s)':>7} {'error (°)':>10} {'motor kiri':>11} {'motor kanan':>12}\n"
+          f"  {koma(0, 2):>7} {koma(e_diam, 1, True):>10} {'diam':>11} {'diam':>12}", flush=True)
     t0 = t_lihat = time.monotonic()
     alasan, reset, hilang = None, 0, False
     g.kontinu(dasar, dasar)
@@ -348,6 +358,9 @@ def jalan_kendali(mode, target, latar, kamera, g, mode_yolo):
                     k: round(pid.terakhir[k], 3) for k in ("p", "i", "d", "u", "dt")},
                     "u_motor": round(u, 2), "kiri": round(dasar + u, 2), "kanan": round(dasar - u, 2),
                     "y_bawah": round(y2 / h["H"], 3)})
+                b = log[-1]
+                print(f"  {koma(b['t'], 2):>7} {koma(e, 1, True):>10} {koma(b['kiri'], 1):>11} {koma(b['kanan'], 1):>12}"
+                      + ("   sampai" if alasan else ""), flush=True)
                 t_lihat, hilang = now, False
             elif now - t_lihat > C.KENDALI_TARGET_HILANG_S and not hilang:
                 pid.reset()                                  # sama dengan otak.py: koreksi dinolkan, maju lurus
@@ -364,32 +377,169 @@ def jalan_kendali(mode, target, latar, kamera, g, mode_yolo):
         return None, []
     dt = [b["t"] - a["t"] for a, b in zip(log, log[1:])]
     return {"rmse_deg": round(math.sqrt(statistics.mean(x["e_deg"] ** 2 for x in log)), 3), "waktu_s": round(waktu, 2),
-            "sampai": int(alasan == "sampai"), "alasan": alasan, "e_awal": log[0]["e_deg"], "n_deteksi": len(log),
+            "sampai": int(alasan == "sampai"), "alasan": alasan, "e_awal": round(e_diam, 3), "e_akhir": log[-1]["e_deg"],
+            "n_deteksi": len(log),
             "dt_rata": round(statistics.mean(dt), 2) if dt else "", "reset": reset}, log
 
 
+def koma(v, n=2, tanda=False):
+    """Angka gaya Indonesia (koma desimal), siap disalin ke laporan."""
+    v = round(float(v), n) + 0.0                         # + 0.0: jangan menulis -0,0
+    return (f"{v:+.{n}f}" if tanda and v else f"{v:.{n}f}").replace(".", ",")
+
+
+def rata_sd(v, n=2):
+    """(rata-rata, simpangan baku sampel) sebagai teks. '-' kalau datanya belum cukup."""
+    return koma(statistics.mean(v), n) if v else "-", koma(statistics.stdev(v), n) if len(v) > 1 else "-"
+
+
+def deret_error(mode, b):
+    """[(t, error)] satu percobaan. Titik pertama = error saat robot masih diam (t = 0)."""
+    log = baca_csv(f"kendali_log/{mode}_{int(b['nomor']):02d}.csv")
+    return [(0.0, float(b["e_awal"]))] + [(max(0.0, float(x["t"])), float(x["e_deg"])) for x in log]
+
+
+def tampil_kendali():
+    """Cetak semua hasil P dan PID di terminal: tabel laporan, isi paragraf, dan data untuk grafik."""
+    data = baca_csv("kendali.csv")
+    if not data:
+        print("Belum ada data kendali. Jalankan: python ambil_data.py kendali")
+        return
+    per = {m: {int(b["nomor"]): b for b in data if b["mode"] == m} for m in ("P", "PID")}
+    nomor = range(1, max([JUMLAH_UJI_KENDALI, *per["P"], *per["PID"]]) + 1)
+    kolom = [("P", "rmse_deg", 2), ("PID", "rmse_deg", 2), ("P", "simpangan_cm", 1), ("PID", "simpangan_cm", 1)]
+    garis = "+" + "-" * 16 + ("+" + "-" * 14) * 4 + "+"
+
+    def baris(judul, isi):
+        print(f"| {judul:<14} " + "".join(f"| {x:>12} " for x in isi) + "|")
+
+    print("\n" + "=" * len(garis) + "\nTABEL 4.4  HASIL PERCOBAAN KENDALI P DAN PID   (catat ke laporan)\n" + garis)
+    baris("Percobaan", ["RMSE P (°)", "RMSE PID (°)", "Simp. P (cm)", "Simp.PID(cm)"])
+    print(garis)
+    for n in nomor:
+        baris(str(n), [koma(per[m][n][k], d) if n in per[m] and per[m][n][k] != "" else "-" for m, k, d in kolom])
+    print(garis)
+    ringkas = [rata_sd([float(b[k]) for b in per[m].values() if b[k] != ""], d) for m, k, d in kolom]
+    baris("Rata-rata", [r[0] for r in ringkas])
+    baris("Simpangan baku", [r[1] for r in ringkas])
+    print(garis)
+
+    print("\nDATA TAMBAHAN TIAP PERCOBAAN")
+    print(f"  {'':8}{'error awal':>11}{'error akhir':>13}{'waktu (s)':>11}{'sampai':>8}{'berhasil':>10}")
+    for n in nomor:
+        for m in ("P", "PID"):
+            if n in per[m]:
+                b = per[m][n]
+                print(f"  {m + ' ' + str(n):8}{koma(b['e_awal'], 1, True) + '°':>11}{koma(b['e_akhir'], 1, True) + '°':>13}"
+                      f"{koma(b['waktu_s'], 1):>11}{'ya' if b['sampai'] == '1' else 'tidak':>8}{'ya' if b['berhasil'] == '1' else 'tidak':>10}")
+
+    print("\nISI PARAGRAF DI BAWAH GAMBAR 4.5   (rata-rata besar error, tanpa tanda + / -)")
+    for m in ("P", "PID"):
+        if not per[m]:
+            continue
+        awal, kecil, t_kecil, sisa = [], [], [], []
+        for b in per[m].values():
+            d = deret_error(m, b)
+            t, e = min(d, key=lambda x: abs(x[1]))
+            awal.append(abs(d[0][1]))
+            kecil.append(abs(e))
+            t_kecil.append(t)
+            sisa.append(abs(d[-1][1]))
+        w = [float(b["waktu_s"]) for b in per[m].values() if b["sampai"] == "1"]
+        print(f"  Kendali {m} ({len(per[m])} percobaan)\n"
+              f"    error awal          : {rata_sd(awal, 1)[0]}°\n"
+              f"    turun menjadi       : {rata_sd(kecil, 1)[0]}° dalam {rata_sd(t_kecil, 1)[0]} detik   (error terkecil dan waktunya)\n"
+              f"    sisa error          : {rata_sd(sisa, 1)[0]}°   (saat robot berhenti)\n"
+              f"    waktu sampai target : {rata_sd(w, 1)[0]} detik\n"
+              f"    berhasil            : {sum(b['berhasil'] == '1' for b in per[m].values())} dari {len(per[m])}"
+              f"   (sampai dan simpangan <= {BATAS_BERHASIL_CM} cm)")
+
+    print("\nDATA GRAFIK GAMBAR 4.5   (t detik : error derajat)")
+    for n in nomor:
+        for m in ("P", "PID"):
+            if n in per[m]:
+                print(f"  {m} {n} | " + " ".join(f"{t:.2f}:{e:.1f}" for t, e in deret_error(m, per[m][n])))
+    b = data[-1]
+    print(f"  pengaturan | target {b['target']}, kecepatan {b['kecepatan']}, COCO {'ya' if b['yolo'] == 'dekati' else 'tidak'}, "
+          + ", ".join(f"{m} Kp {x['kp']} Ki {x['ki']} Kd {x['kd']}" for m in per for x in list(per[m].values())[-1:]))
+    print("=" * len(garis))
+    print("Untuk grafik: salin semua teks dari TABEL 4.4 sampai baris 'pengaturan', lalu kirim ke Claude.")
+    kurang = [f"{m} {n}" for n in range(1, JUMLAH_UJI_KENDALI + 1) for m in ("P", "PID") if n not in per[m]]
+    if kurang:
+        print("Belum diambil: " + ", ".join(kurang))
+    kosong = [f"{m} {n}" for m in per for n, b in per[m].items() if b["simpangan_cm"] == ""]
+    if kosong:
+        print("Simpangan belum diisi: " + ", ".join(kosong))
+
+
+def cek_arah_kamera(target, latar, kamera, mode_yolo):
+    """Kamera harus menghadap lurus ke depan: error 0° harus berarti target tepat di depan robot."""
+    from otak import sudut_x
+    while True:
+        j = input(f"CEK KAMERA: letakkan {target} TEPAT LURUS di depan robot, ±1,5 m. Enter = cek, l = lewati: ").strip().lower()
+        if j == "l":
+            return
+        latar.mode, sudut, t_lama, t0 = mode_yolo, [], 0.0, time.monotonic()
+        while len(sudut) < 3 and time.monotonic() - t0 < 12:
+            f = kamera.read(lebih_baru_dari=t_lama)
+            if f is None:
+                raise RuntimeError("frame kamera tidak datang")
+            t_lama = kamera.t
+            latar.kirim(f, t_lama)
+            h = latar.ambil()
+            if h and h["mode"] == mode_yolo and h["t_frame"] >= t0 and h[target]:
+                _, x1, _, x2, _ = max(h[target], key=lambda k: k[4])
+                sudut.append(sudut_x((x1 + x2) / 2, h["W"], h["H"]))
+        if len(sudut) < 3:
+            print(f"  {target} tidak terdeteksi. Cek gambar kamera di browser, cahaya, dan jaraknya.")
+            continue
+        e = statistics.median(sudut)
+        if abs(e) <= 2:
+            print(f"  Kamera lurus (selisih {koma(e, 1, True)}°).\n")
+            return
+        print(f"  Kamera miring: {target} terbaca {koma(abs(e), 1)}° di {'kanan' if e > 0 else 'kiri'}. "
+              f"Putar kamera sedikit ke {'kanan' if e > 0 else 'kiri'}, lalu cek lagi.")
+
+
 def kendali(a):
+    if a.hasil:
+        tampil_kendali()
+        return
+    if a.nomor and not a.mode:
+        raise SystemExit("Tulis juga modenya, misalnya: python ambil_data.py kendali --mode PID --nomor 3")
+    if a.nomor and a.nomor > JUMLAH_UJI_KENDALI:
+        raise SystemExit(f"--nomor untuk kendali 1 sampai {JUMLAH_UJI_KENDALI}")
+    if a.baru and (DATA / "kendali.csv").exists():
+        cadangan = DATA / time.strftime("kendali_lama_%Y%m%d_%H%M%S")
+        cadangan.mkdir(parents=True)
+        for nama in ("kendali.csv", "kendali_log"):
+            if (DATA / nama).exists():
+                os.replace(DATA / nama, cadangan / nama)
+        print(f"Data lama dipindah ke {cadangan}")
+    mode_yolo = "dekati" if a.coco else "kunci"
+    if not a.coco:
+        C.COCO_MODEL = None
+    atur = {"target": a.target, "yolo": mode_yolo, "kecepatan": C.SPEED_DEKATI}
+    penguat = {"P": (C.KP_BELOK_P, 0, 0), "PID": (C.KP_BELOK, C.KI_BELOK, C.KD_BELOK)}
+    for b in baca_csv("kendali.csv"):
+        sama = all(str(b[k]) == str(v) for k, v in atur.items()) and "e_akhir" in b and \
+            tuple(float(b[k]) for k in ("kp", "ki", "kd")) == tuple(map(float, penguat[b["mode"]]))
+        if not sama:
+            raise SystemExit("Data yang sudah ada diambil dengan pengaturan lain (target, COCO, kecepatan, atau Kp/Ki/Kd). "
+                             "P dan PID harus diuji dengan pengaturan yang sama.\n"
+                             "Mulai dari nol: python ambil_data.py kendali --baru   (data lama disimpan, tidak dihapus)")
     from deteksi_latar import DeteksiLatar, Detektor
     from gerak import Gerak
     from kamera import Kamera
     from motor import Motor
-    if a.nomor and not a.mode:
-        raise SystemExit("Tulis juga modenya, misalnya: python ambil_data.py kendali --mode PID --nomor 3")
-    mode_yolo = "kunci" if a.tanpa_coco else "dekati"
-    if a.tanpa_coco and C.COCO_MODEL:
-        C.COCO_MODEL = None
-    lama = baca_csv("kendali.csv")
-    beda = {(b["target"], b["yolo"]) for b in lama} - {(a.target, mode_yolo)}
-    if beda:
-        raise SystemExit(f"Data yang sudah ada memakai pengaturan lain {sorted(beda)}. P dan PID harus diuji dengan "
-                         "pengaturan yang sama: pakai pilihan yang sama, atau pindahkan data_laporan/kendali.csv dulu.")
     print(f"KENDALI P DAN PID | target {a.target} | kecepatan {C.SPEED_DEKATI} | P: Kp {C.KP_BELOK_P} | "
           f"PID: Kp {C.KP_BELOK}, Ki {C.KI_BELOK}, Kd {C.KD_BELOK}")
     print(f"""
 Siapkan di lantai (HARUS SAMA untuk semua percobaan, beri tanda lakban):
   - posisi dan arah awal robot
   - {a.target} sekitar 150-200 cm di depan, digeser ±30 cm ke samping (supaya kendali punya error untuk dikoreksi)
-Berhasil = sampai di target dan simpangan akhir paling banyak {BATAS_BERHASIL_CM} cm.
+Simpangan = jarak samping {a.target} ke garis tengah robot setelah berhenti (cm, selalu positif, diukur dengan penggaris).
+Berhasil = sampai di target dan simpangan paling banyak {BATAS_BERHASIL_CM} cm.
 """)
     latar = DeteksiLatar(Detektor())
     kamera = Kamera(C.CAMERA_INDEX, C.FRAME_W, C.FRAME_H, C.CAMERA_FPS)
@@ -397,20 +547,23 @@ Berhasil = sampai di target dan simpangan akhir paling banyak {BATAS_BERHASIL_CM
     g = Gerak(motor)
     layar = Tampilan(kamera, a.stream)
     try:
+        layar.status("cek arah kamera")
+        cek_arah_kamera(a.target, latar, kamera, mode_yolo)
+        print(f"Sekarang letakkan {a.target} di tanda lakbannya (digeser ke samping).\n")
         while True:
             data = baca_csv("kendali.csv")
             ada = {m: {int(b["nomor"]) for b in data if b["mode"] == m} for m in ("P", "PID")}
             if a.nomor:
                 mode, no = a.mode, a.nomor
             else:
-                kurang = [(n, m) for n in range(1, JUMLAH_UJI + 1) for m in (("P", "PID") if n % 2 else ("PID", "P"))
+                kurang = [(n, m) for n in range(1, JUMLAH_UJI_KENDALI + 1) for m in (("P", "PID") if n % 2 else ("PID", "P"))
                           if n not in ada[m] and a.mode in (None, m)]
                 if not kurang:
-                    print("Semua percobaan kendali sudah lengkap. Lanjut: python olah_data.py")
+                    print("Semua percobaan kendali sudah lengkap.")
                     break
                 no, mode = kurang[0]                     # P dan PID bergantian: baterai melemah dirasakan keduanya
             layar.status(f"{mode} percobaan {no}")
-            j = input(f"[{mode} {no}/{JUMLAH_UJI}] Kembalikan robot ke tanda awal. Enter = mulai, k = keluar: ").strip().lower()
+            j = input(f"[{mode} {no}/{JUMLAH_UJI_KENDALI}] Kembalikan robot ke tanda awal. Enter = mulai, k = keluar: ").strip().lower()
             if j == "k":
                 break
             time.sleep(1)
@@ -421,24 +574,28 @@ Berhasil = sampai di target dan simpangan akhir paling banyak {BATAS_BERHASIL_CM
                 print("\n  Dihentikan, percobaan ini tidak disimpan.")
                 continue
             if r is None:
-                print(f"  {a.target} tidak terlihat dari posisi awal. Robot tidak dijalankan, cek kamera di browser.")
+                print(f"  {a.target} tidak terlihat. Percobaan tidak disimpan, cek kamera di browser.")
                 continue
-            print(f"  {r['alasan']} | RMSE {r['rmse_deg']:.2f}° | {r['waktu_s']:.1f} s | error awal {r['e_awal']:+.1f}° | "
-                  f"{r['n_deteksi']} deteksi, jarak antar deteksi {r['dt_rata']} s")
+            if not log:
+                print(f"  {a.target} sudah di tepi bawah gambar sebelum robot jalan. Robot tidak dijalankan: jauhkan {a.target} "
+                      "atau naikkan arah kamera.")
+                continue
+            print(f"  {r['alasan']} | RMSE {koma(r['rmse_deg'])}° | {koma(r['waktu_s'], 1)} s | error {koma(r['e_awal'], 1, True)}° -> "
+                  f"{koma(r['e_akhir'], 1, True)}° | {r['n_deteksi']} deteksi")
             if r["n_deteksi"] > 2 and r["reset"] >= (r["n_deteksi"] - 1) / 2:
                 print("  PERINGATAN: deteksi terlalu lambat, bagian I dan D terus dimulai ulang, jadi PID bekerja seperti P.\n"
-                      "              Pindahkan data_laporan/kendali.csv, lalu ulangi dari awal dengan --tanpa-coco")
-            s = tanya_angka(f"  Simpangan akhir: jarak samping {a.target} ke garis tengah robot (cm, Enter = tidak bisa diukur): ", True)
-            if input("  Enter = simpan, u = ulangi percobaan ini: ").strip().lower() == "u":
+                      "              Jangan pakai --coco dan tutup halaman browser, lalu ulangi dengan --baru")
+            s = tanya_angka(f"  Simpangan akhir {a.target} dalam cm (Enter = tidak bisa diukur): ", True)
+            if input("  Enter = simpan, u = ulangi (hanya kalau salah pasang / terganggu): ").strip().lower() == "u":
                 continue
             r.update(simpangan_cm="" if s is None else s,
                      berhasil=int(bool(r["sampai"]) and s is not None and s <= BATAS_BERHASIL_CM))
             (DATA / "kendali_log").mkdir(parents=True, exist_ok=True)
             tulis_csv(f"kendali_log/{mode}_{no:02d}.csv", log)
+            kp, ki, kd = penguat[mode]
             simpan_baris("kendali.csv", ["mode", "nomor"], {
-                "mode": mode, "nomor": no, **r, "target": a.target, "yolo": mode_yolo, "kecepatan": C.SPEED_DEKATI,
-                "kp": C.KP_BELOK_P if mode == "P" else C.KP_BELOK, "ki": 0 if mode == "P" else C.KI_BELOK,
-                "kd": 0 if mode == "P" else C.KD_BELOK, "batas_cm": BATAS_BERHASIL_CM, "waktu": waktu_kini()})
+                "mode": mode, "nomor": no, **r, **atur, "kp": kp, "ki": ki, "kd": kd,
+                "batas_cm": BATAS_BERHASIL_CM, "waktu": waktu_kini()})
             print(f"  Tersimpan: {'BERHASIL' if r['berhasil'] else 'GAGAL'}\n")
             if a.nomor:
                 break
@@ -449,6 +606,7 @@ Berhasil = sampai di target dan simpangan akhir paling banyak {BATAS_BERHASIL_CM
         motor.close()
         latar.close()
         kamera.close()
+        tampil_kendali()
 
 
 # ------------------------------------------------------------------ 4. KETAHANAN (ROBUSTNESS)
@@ -710,7 +868,7 @@ def daftar():
     print(f"  1. komputasi   {len(k)}/4 keadaan robot")
     print(f"  2. gerak       {'jelajah sudah diukur' if any(b['gerak'] == 'jelajah' for b in baca_csv('gerak.csv')) else 'jelajah BELUM diukur'}")
     d = baca_csv("kendali.csv")
-    print("  3. kendali     " + ", ".join(f"{m} {sum(b['mode'] == m for b in d)}/{JUMLAH_UJI}" for m in ("P", "PID")))
+    print("  3. kendali     " + ", ".join(f"{m} {sum(b['mode'] == m for b in d)}/{JUMLAH_UJI_KENDALI}" for m in ("P", "PID")))
     print("  4. ketahanan")
     for kode, (uji, foto, belum) in hitung_ketahanan().items():
         print(f"       {kode:11s} {uji:2d}/{JUMLAH_UJI} percobaan" + (f", {belum} dari {foto} foto belum dianotasi" if belum else ""))
@@ -725,7 +883,10 @@ def main():
     ap.add_argument("--mode", choices=["P", "PID"])
     ap.add_argument("--nomor", type=int)
     ap.add_argument("--target", choices=["mark", "daun"], default="mark")
-    ap.add_argument("--tanpa-coco", action="store_true")
+    ap.add_argument("--coco", action="store_true", help="kendali: jalankan COCO juga, seperti di main.py")
+    ap.add_argument("--tanpa-coco", action="store_true", help=argparse.SUPPRESS)      # sekarang sudah bawaan
+    ap.add_argument("--hasil", action="store_true", help="kendali: tampilkan hasil saja, robot tidak bergerak")
+    ap.add_argument("--baru", action="store_true", help="kendali: mulai dari nol, data lama dipindah ke cadangan")
     ap.add_argument("--tanpa-jalan", action="store_true")
     ap.add_argument("--ulang", metavar="KODE", choices=list(VARIASI), help="anotasi: tandai ulang satu variasi")
     ap.add_argument("--stream", type=int, default=8080, metavar="PORT")
