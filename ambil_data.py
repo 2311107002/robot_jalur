@@ -8,24 +8,27 @@ AMBIL DATA UNTUK LAPORAN — sesuai tabel di percobaan.xlsx. Semua hasil disimpa
                                              # tabel, isi paragraf, dan data grafik tampil di terminal
   python ambil_data.py kendali --hasil       # tampilkan lagi hasilnya (robot tidak bergerak)
   python ambil_data.py kendali --baru        # mulai dari nol (data lama dipindah ke folder cadangan, tidak dihapus)
-  python ambil_data.py ketahanan             # daftar variasi tabel Robustness
-  python ambil_data.py ketahanan terang      # 10 percobaan untuk satu variasi
-  python ambil_data.py anotasi               # tandai letak daun / mark yang SEBENARNYA di foto (di browser)
+  python ambil_data.py statistik             # tabel Analisis Statistik P dan PID, dihitung dari data kendali (robot tidak bergerak)
+  python ambil_data.py ketahanan             # tabel Ketahanan: dipandu dari kondisi ke kondisi, 5 percobaan tiap kondisi
+  python ambil_data.py ketahanan redup       # langsung ke satu kondisi (acuan lambat cepat res2 res3 gangguan jarak100
+                                             # jarak200 redup)
+  python ambil_data.py ketahanan --hasil     # tampilkan lagi tabel, isi paragraf, dan data diagram batang
+  python ambil_data.py ketahanan --baru      # mulai dari nol (data lama dipindah ke folder cadangan)
 Lalu:  python olah_data.py                   # hitung semuanya dan isi hasil_percobaan.xlsx
 
 Pilihan tambahan:
-  --nomor 3        ulangi percobaan nomor 3 (menggantikan data lama). kendali: tambahkan --mode P atau --mode PID
+  --nomor 3        ulangi percobaan nomor 3 (menggantikan data lama). kendali: tambahkan --mode P atau --mode PID,
+                   ketahanan: tulis kondisinya, misalnya  ketahanan redup --nomor 3
   --target daun    kendali: target yang didekati (bawaan mark)
   --conf 0.15      kendali: keyakinan minimal target (bawaan 0.25). Turunkan kalau target tidak terlihat dari jauh
   --coco           kendali: COCO ikut dijalankan seperti di main.py (deteksi jadi lebih lambat). Bawaan: tanpa COCO
-  --tanpa-jalan    ketahanan: hanya foto untuk Precision / Recall, robot tidak bergerak
 Program berhenti di tengah? Jalankan lagi perintah yang sama, percobaan dilanjutkan dari nomor yang belum ada.
 Ctrl+C saat robot bergerak = robot berhenti, percobaan itu tidak disimpan. Lihat kamera: http://<ip-pi>:8080
 Servo mengikuti SERVO_AKTIF di servo.py. Hentikan dulu program robot lain sebelum mengambil data.
 """
 import argparse
-import base64
 import csv
+import itertools
 import json
 import math
 import os
@@ -45,12 +48,13 @@ DATA = HERE / "data_laporan"
 FOTO = DATA / "ketahanan_foto"
 
 # ------------------------------------------------------------------ pengaturan percobaan (ubah SEBELUM mulai)
-JUMLAH_UJI = 10                     # ketahanan: percobaan tiap variasi
+JUMLAH_UJI = 5                      # ketahanan: percobaan tiap kondisi
 JUMLAH_UJI_KENDALI = 5              # kendali: percobaan P dan percobaan PID, masing-masing sebanyak ini
 KOMPUTASI_S = 60                    # lama pengukuran tiap keadaan robot (detik)
 RESOLUSI = [(320, 240), (640, 480), (160, 120)]                 # baris Resolusi kamera 1, 2, 3
-KECEPATAN = {"rendah": 10, "sedang": 20, "tinggi": 40}          # SPEED_DEKATI untuk baris Kecepatan
+KECEPATAN = {"lambat": 25, "cepat": 75}                         # kecepatan maju menyerok. Sedang = SPEED_KERUK di config.py
 FOTO_PER_UJI = 5                    # foto tiap percobaan untuk Precision / Recall
+FOTO_GERAK_CM = 25                  # foto bergerak hanya diambil selama 25 cm pertama (sesudah itu daun keluar gambar)
 BATAS_BERHASIL_CM = 5               # kendali: berhasil = sampai di dekat target DAN simpangan akhir <= ini
 KENDALI_CONF = 0.25                 # kendali: keyakinan minimal target (lebih rendah dari config.py supaya lebih mudah terlihat)
 KENDALI_SPEED = 5                   # kendali: kecepatan maju. Lama tiap maju = JELAJAH_MAJU_S, sama dengan saat menjelajah
@@ -58,19 +62,17 @@ DEKAT_LANGKAH_MAKS = 8              # kendali: paling banyak sekian kali maju
 DEKAT_BESAR = 1.8                   # kendali: berhenti kalau target tampak sekian kali lebih lebar dari awal (50 cm -> ±28 cm)
 DEKAT_PUTAR_MAKS = 30               # kendali: putaran badan terbesar tiap langkah (derajat)
 
-VARIASI = {   # kode: (faktor, keterangan yang harus disiapkan, robot dijalankan?)
-    "terang": ("Pencahayaan", "lampu terang, daun ±1 m di depan kamera", True),
-    "redup": ("Pencahayaan", "lampu diredupkan, daun di tempat yang sama", True),
-    "jarak50": ("Jarak target", "daun 50 cm dari kamera", True),
-    "jarak100": ("Jarak target", "daun 1 m dari kamera", True),
-    "jarak200": ("Jarak target", "daun 2 m dari kamera (hanya foto, sesuai tabel)", False),
-    "res1": ("Resolusi kamera", f"{RESOLUSI[0][0]} x {RESOLUSI[0][1]}, daun ±1 m", True),
-    "res2": ("Resolusi kamera", f"{RESOLUSI[1][0]} x {RESOLUSI[1][1]}, daun ±1 m", True),
-    "res3": ("Resolusi kamera", f"{RESOLUSI[2][0]} x {RESOLUSI[2][1]}, daun ±1 m", True),
-    "gangguan": ("Gangguan", "pasang gangguannya (mis. kipas angin), daun ±1 m", True),
-    "pwm_rendah": ("Kecepatan", f"kecepatan mendekat {KECEPATAN['rendah']}, daun ±1 m", True),
-    "pwm_sedang": ("Kecepatan", f"kecepatan mendekat {KECEPATAN['sedang']}, daun ±1 m", True),
-    "pwm_tinggi": ("Kecepatan", f"kecepatan mendekat {KECEPATAN['tinggi']}, daun ±1 m", True),
+_ACUAN = "cahaya terang, 1 daun 50 cm di depan kamera, tanpa gangguan"
+KONDISI = {   # kode: (nama, yang harus disiapkan, foto diam?, robot dijalankan?, foto bergerak?)
+    "acuan": ("Kondisi acuan", _ACUAN, True, True, True),
+    "lambat": ("Kecepatan rendah", _ACUAN, False, True, True),
+    "cepat": ("Kecepatan tinggi", _ACUAN, False, True, True),
+    "res2": (f"Resolusi {RESOLUSI[1][0]} x {RESOLUSI[1][1]}", _ACUAN, True, True, False),
+    "res3": (f"Resolusi {RESOLUSI[2][0]} x {RESOLUSI[2][1]}", _ACUAN, True, True, False),
+    "gangguan": ("Gangguan", "sama dengan acuan, tapi NYALAKAN gangguannya (misalnya kipas angin)", True, True, False),
+    "jarak100": ("Jarak 1 m", "matikan gangguan, daun dipindah ke 1 m di depan kamera", True, True, False),
+    "jarak200": ("Jarak 2 m", "daun dipindah ke 2 m. Robot TIDAK bergerak, hanya foto", True, False, False),
+    "redup": ("Cahaya redup", "daun kembali ke 50 cm, lampu DIREDUPKAN", True, True, False),
 }
 KEADAAN = [("jelajah", "Menelusuri jalur"), ("kunci", "Mengunci target"), ("dekati", "Mendekati target"),
            ("aman", "Menghindar")]
@@ -158,6 +160,7 @@ class Tampilan:
 
     def __init__(self, kamera, port):
         self.kamera, self.jalan, self.stream = kamera, True, None
+        self.beku = None                                 # gambar tetap yang ditampilkan (kamera tidak dibaca)
         self.kotak = None                                # (box, teks, waktu) target terakhir, digambar di browser
         if port:
             from stream import MjpegStream
@@ -169,7 +172,9 @@ class Tampilan:
         import cv2
         from kolom import gambar_kolom
         while self.jalan:
-            if self.stream.ditonton:
+            if self.stream.ditonton and self.beku is not None:
+                self.stream.update(self.beku)
+            elif self.stream.ditonton:
                 f = self.kamera.read(lebih_baru_dari=time.monotonic() - 0.2, timeout=0.5)
                 if f is not None:
                     f = f.copy()
@@ -711,27 +716,167 @@ Berhasil = sampai di dekat target dan simpangan paling banyak {BATAS_BERHASIL_CM
         tampil_kendali()
 
 
+# ------------------------------------------------------------------ 3b. ANALISIS STATISTIK (tanpa scipy)
+ALFA = 0.05
+
+
+def uji_shapiro(x):
+    """Nilai p uji kenormalan Shapiro-Wilk (Royston 1995), 3 sampai 11 data. Semua data sama -> 0 (dianggap tidak normal)."""
+    x, n, nd = sorted(x), len(x), statistics.NormalDist()
+    rata = statistics.mean(x)
+    ss = sum((v - rata) ** 2 for v in x)
+    if ss < 1e-12:
+        return 0.0
+    if n == 3:
+        a = [-math.sqrt(0.5), 0.0, math.sqrt(0.5)]
+    else:
+        m = [nd.inv_cdf((i - 0.375) / (n + 0.25)) for i in range(1, n + 1)]
+        mm, u = sum(v * v for v in m), 1 / math.sqrt(n)
+
+        def poli(c, v):
+            return sum(k * v ** i for i, k in enumerate(c))
+        an = poli([m[-1] / math.sqrt(mm), 0.221157, -0.147981, -2.071190, 4.434685, -2.706056], u)
+        if n > 5:
+            an1 = poli([m[-2] / math.sqrt(mm), 0.042981, -0.293762, -1.752461, 5.682633, -3.582633], u)
+            phi = (mm - 2 * m[-1] ** 2 - 2 * m[-2] ** 2) / (1 - 2 * an ** 2 - 2 * an1 ** 2)
+            a = [-an, -an1] + [v / math.sqrt(phi) for v in m[2:-2]] + [an1, an]
+        else:
+            phi = (mm - 2 * m[-1] ** 2) / (1 - 2 * an ** 2)
+            a = [-an] + [v / math.sqrt(phi) for v in m[1:-1]] + [an]
+    w = min(1.0, sum(k * v for k, v in zip(a, x)) ** 2 / ss)
+    if n == 3:
+        return max(0.0, 6 / math.pi * (math.asin(math.sqrt(w)) - math.asin(math.sqrt(0.75))))
+    if w >= 1.0:
+        return 1.0
+    g = -2.273 + 0.459 * n
+    if math.log(1 - w) >= g:
+        return 0.0
+    y = -math.log(g - math.log(1 - w))
+    mu = 0.5440 - 0.39978 * n + 0.025054 * n ** 2 - 0.0006714 * n ** 3
+    sd = math.exp(1.3822 - 0.77857 * n + 0.062767 * n ** 2 - 0.0020322 * n ** 3)
+    return 1 - nd.cdf((y - mu) / sd)
+
+
+def uji_welch(a, b):
+    """(t, derajat bebas, p dua sisi) uji t Welch, Persamaan (4.1)."""
+    va, vb = statistics.variance(a) / len(a), statistics.variance(b) / len(b)
+    t = (statistics.mean(a) - statistics.mean(b)) / math.sqrt(va + vb)
+    db = (va + vb) ** 2 / (va ** 2 / (len(a) - 1) + vb ** 2 / (len(b) - 1))
+    # p = luas dua ekor distribusi t; dengan x = tan(q).akar(db) integralnya terbatas, dihitung dengan aturan Simpson
+    q0, n = math.atan(abs(t) / math.sqrt(db)), 2000
+    h = (math.pi / 2 - q0) / n
+    f = [max(0.0, math.cos(q0 + i * h)) ** (db - 1) for i in range(n + 1)]
+    luas = h / 3 * (f[0] + f[-1] + 4 * sum(f[1:-1:2]) + 2 * sum(f[2:-1:2]))
+    return t, db, min(1.0, 2 * luas * math.exp(math.lgamma((db + 1) / 2) - math.lgamma(db / 2)) / math.sqrt(math.pi))
+
+
+def uji_mann_whitney(a, b):
+    """(U, p dua sisi) Mann-Whitney eksak: semua kemungkinan pembagian data dihitung, jadi tepat walau ada nilai kembar."""
+    semua = list(a) + list(b)
+    rang = [sum(v < x for v in semua) + (sum(v == x for v in semua) + 1) / 2 for x in semua]
+    tengah = len(a) * (len(semua) + 1) / 2
+    nyata = abs(sum(rang[:len(a)]) - tengah)
+    kasus = [abs(sum(c) - tengah) >= nyata - 1e-9 for c in itertools.combinations(rang, len(a))]
+    return sum(rang[:len(a)]) - len(a) * (len(a) + 1) / 2, sum(kasus) / len(kasus)
+
+
+def uji_fisher(ya1, n1, ya2, n2):
+    """Nilai p dua sisi uji eksak Fisher untuk jumlah berhasil ya1 dari n1 dan ya2 dari n2."""
+    k, n = ya1 + ya2, n1 + n2
+    pel = {i: math.comb(n1, i) * math.comb(n2, k - i) / math.comb(n, k) for i in range(max(0, k - n2), min(k, n1) + 1)}
+    return min(1.0, sum(p for p in pel.values() if p <= pel[ya1] * (1 + 1e-7)))
+
+
+def statistik(a):
+    data = baca_csv("kendali.csv")
+    per = {m: sorted((b for b in data if b["mode"] == m), key=lambda b: int(b["nomor"])) for m in ("P", "PID")}
+    if min(len(per["P"]), len(per["PID"])) < 3:
+        raise SystemExit(f"Data belum cukup (P {len(per['P'])}, PID {len(per['PID'])}, minimal 3). "
+                         "Ambil dulu: python ambil_data.py kendali")
+    for m in per:                                        # simpangan yang tadi dilewati, ditanya di sini lalu disimpan
+        for b in per[m]:
+            if b["simpangan_cm"] == "":
+                v = tanya_angka(f"Simpangan {m} {b['nomor']} belum diisi. Ketik dalam cm (Enter = memang tidak diukur): ", True)
+                if v is not None:
+                    b["simpangan_cm"] = str(v)
+                    b["berhasil"] = str(int(b["sampai"] == "1" and v <= float(b["batas_cm"])))
+                    simpan_baris("kendali.csv", ["mode", "nomor"], b)
+    nilai_p = lambda p: "< 0,001" if p < 0.001 else koma(p, 3)
+    putusan = lambda p: "signifikan" if p < ALFA else "tidak signifikan"
+    baris, rinci, hasil = [], [], {}
+    for judul, k, sampai, d in (("RMSE (°)", "rmse_deg", False, 2), ("Simpangan akhir (cm)", "simpangan_cm", False, 1),
+                                ("Waktu penyelesaian (s)", "waktu_s", True, 1)):
+        x, y = ([float(b[k]) for b in per[m] if b[k] != "" and (not sampai or b["sampai"] == "1")] for m in ("P", "PID"))
+        rx, ry = (koma(statistics.mean(v), d) if v else "-" for v in (x, y))
+        if min(len(x), len(y)) < 3:
+            baris.append([judul, rx, ry, "-", "-", "data kurang"])
+            continue
+        px, py = uji_shapiro(x), uji_shapiro(y)
+        rinci.append(f"  {judul:23} Shapiro-Wilk P p = {nilai_p(px)} (n={len(x)}), PID p = {nilai_p(py)} (n={len(y)}) -> "
+                     + ("normal" if min(px, py) >= ALFA else "tidak normal"))
+        if min(px, py) >= ALFA:
+            t, db, p = uji_welch(x, y)
+            uji = "Welch"
+            rinci.append(f"  {'':23} t = {koma(t, 3)}, derajat bebas = {koma(db, 2)}")
+        else:
+            u, p = uji_mann_whitney(x, y)
+            uji = "Mann-Whitney"
+            rinci.append(f"  {'':23} U = {koma(u, 1)}")
+        hasil[k] = (statistics.mean(x), statistics.mean(y), p)
+        baris.append([judul, rx, ry, uji, nilai_p(p), putusan(p)])
+    n = {m: (sum(b["berhasil"] == "1" for b in per[m]), len(per[m])) for m in per}
+    p = uji_fisher(*n["P"], *n["PID"])
+    baris.append(["Tingkat keberhasilan (%)", *(koma(100 * i / j, 0) for i, j in n.values()), "Fisher", nilai_p(p), putusan(p)])
+    lebar = [24, 7, 7, 13, 8, 17]
+    garis = "+" + "+".join("-" * (w + 2) for w in lebar) + "+"
+    print("\nTABEL 4.5  HASIL ANALISIS STATISTIK KENDALI P DAN PID   (catat ke laporan)\n" + garis)
+    for i, b in enumerate([["Metrik", "P", "PID", "Uji", "Nilai p", "Kesimpulan"]] + baris):
+        print("| " + " | ".join(f"{v:<{w}}" for v, w in zip(b, lebar)) + " |" + ("\n" + garis if i == 0 else ""))
+    print(garis + "\n\nRINCIAN UJI   (normal kalau kedua p >= 0,05)")
+    print("\n".join(rinci))
+    print(f"  Berhasil: P {n['P'][0]} dari {n['P'][1]}, PID {n['PID'][0]} dari {n['PID'][1]}. "
+          "Waktu hanya dari percobaan yang sampai di target.")
+    rp, rpid, p = hasil["rmse_deg"]
+    ubah = 100 * (rpid - rp) / rp
+    print(f"\nISI PARAGRAF DI BAWAH TABEL 4.5\n  nilai p RMSE       : {nilai_p(p)}\n  perbedaan RMSE     : {putusan(p)}\n"
+          f"  perubahan RMSE     : {'turun' if ubah < 0 else 'naik'} {koma(abs(ubah), 1)}% terhadap P\n"
+          f"  I dan D memperbaiki: {'terbukti' if p < ALFA and ubah < 0 else 'belum terbukti'}")
+    kp = {m: {b["kp"] for b in per[m]} for m in per}
+    if {float(v) for v in kp["P"]} != {float(v) for v in kp["PID"]}:
+        print(f"  CATATAN: Kp P ({', '.join(kp['P'])}) dan Kp PID ({', '.join(kp['PID'])}) berbeda, "
+              "jadi selisihnya bukan hanya karena I dan D.")
+
+
 # ------------------------------------------------------------------ 4. KETAHANAN (ROBUSTNESS)
-def info_variasi(kode):
+def tanya_jumlah(teks, maks, bawaan):
+    """Bilangan bulat 0..maks. Enter = bawaan (None = harus diisi)."""
+    while True:
+        j = input(teks).strip()
+        if not j and bawaan is not None:
+            return bawaan
+        if j.isdigit() and int(j) <= maks:
+            return int(j)
+        print(f"    tulis angka 0 sampai {maks}")
+
+
+def info_kondisi(kode):
     """Keterangan yang hanya kamu yang tahu (lux, jenis gangguan). Ditanya sekali, lalu disimpan."""
     info = baca_json("ketahanan_info.json", {})
-    if kode in ("terang", "redup") and kode not in info:
-        info[kode] = tanya_angka(f"Berapa lux pencahayaan {kode}? (ukur dengan aplikasi lux meter di HP, di dekat daun): ")
+    if kode in ("acuan", "redup") and kode not in info:
+        info[kode] = tanya_angka(f"  Berapa lux cahaya {'terang' if kode == 'acuan' else 'redup'}? Ukur di dekat daun dengan "
+                                 "aplikasi lux meter di HP (Enter = belum diukur): ", True)
+        if info[kode] is None:
+            del info[kode]
     elif kode == "gangguan" and kode not in info:
-        while not (j := input("Jenis gangguan (mis. angin dari kipas): ").strip()):
+        while not (j := input("  Jenis gangguan (misalnya: angin dari kipas): ").strip()):
             pass
         info[kode] = j
-    elif kode.startswith("pwm_"):
-        from motor import ke_duty
-        info[kode] = [KECEPATAN[kode[4:]], round(100 * ke_duty(KECEPATAN[kode[4:]]))]
-    elif kode.startswith("res"):
-        info[kode] = list(RESOLUSI[int(kode[3]) - 1])
     tulis_json("ketahanan_info.json", info)
 
 
 def jalan_daun(latar, kamera, g, servo, kumpulkan):
-    """Kunci daun -> dekati -> keruk memakai otak.py yang asli, lalu berhenti (tidak kembali ke jalur).
-    -> (berhasil menyelesaikan urutan?, keterangan, foto saat bergerak)"""
+    """Kunci daun (robot diam) -> putar badan kalau perlu -> menyerok, memakai otak.py yang asli, lalu berhenti.
+    -> (urutan selesai?, keterangan, foto saat bergerak)"""
     import cv2
     from jalur import Jalur
     from otak import Otak
@@ -744,15 +889,18 @@ def jalan_daun(latar, kamera, g, servo, kumpulkan):
     g.stop()
     otak._masuk("KUNCI", target="daun")
     g.lanjut()
-    foto, t_lama, t0 = [], 0.0, time.monotonic()
+    foto, t_lama, t0, t_maju = [], 0.0, time.monotonic(), None
+    batas = FOTO_GERAK_CM / max(float(C.KERUK_CM_S), 1.0)          # lama menempuh FOTO_GERAK_CM
     try:
         while otak.state in ("KUNCI", "KERUK"):
             frame = kamera.read(lebih_baru_dari=t_lama)
             if frame is None:
                 raise RuntimeError("frame kamera tidak datang")
             t_lama = kamera.t
-            if kumpulkan and otak.state == "KERUK" and g.bergerak_pada(t_lama) and g.nama_aksi.startswith(("kendali", "maju")):
-                foto.append((otak.tahap == "pid", frame.copy()))
+            if kumpulkan and otak.state == "KERUK" and g.nama_aksi.startswith("maju") and g.bergerak_pada(t_lama):
+                t_maju = t_maju or t_lama
+                if t_lama - t_maju <= batas:
+                    foto.append(frame.copy())
             otak.update(latar.ambil(), cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY), t_lama)
             latar.kirim(frame, t_lama)
             if time.monotonic() - t0 > 60:
@@ -760,114 +908,235 @@ def jalan_daun(latar, kamera, g, servo, kumpulkan):
     finally:
         g.stop()
         g.syarat_langkah = None
-    ket = otak.peristiwa[-1][1].split("] ", 1)[-1].split("   (x ")[0].split(" -> ")[0]
-    mendekat = [f for p, f in foto if p]
-    foto = mendekat if len(mendekat) >= FOTO_PER_UJI else [f for _, f in foto]
+    ket = otak.peristiwa[-1][1].split("] ", 1)[-1].split("   (x ")[0].split(" -> ")[0] if otak.peristiwa else ""
     if len(foto) > FOTO_PER_UJI:                         # diambil merata sepanjang gerakan
         foto = [foto[round(i * (len(foto) - 1) / (FOTO_PER_UJI - 1))] for i in range(FOTO_PER_UJI)]
-    return otak.total_keruk > 0, "halangan terdeteksi" if otak.state == "HINDAR" else ket, foto
+    return otak.total_keruk > 0, ket, foto
 
 
-def simpan_foto(kode, no, foto, det, bergerak):
-    """Foto asli disimpan, hasil YOLO-nya dicatat. Letak yang sebenarnya (gt) diisi lewat 'anotasi'."""
+def periksa_foto(kode, no, jenis, foto, det, layar):
+    """YOLO memeriksa tiap foto, hasilnya tampil di browser, lalu kamu menyatakan mana yang benar.
+    Di tempat uji hanya ada SATU daun. -> dict tp, fp, fn"""
     import cv2
+    import numpy as np
     FOTO.mkdir(parents=True, exist_ok=True)
-    baru = []
-    for i, f in enumerate(foto, 1):
-        nama = f"{kode}_{no:02d}_{i}.jpg"
-        cv2.imwrite(str(FOTO / nama), f, [cv2.IMWRITE_JPEG_QUALITY, 95])
-        h = det(f, "kunci")
-        baru.append({"file": nama, "kode": kode, "uji": no, "grup": f"{kode}_{no:02d}" + (f"_{i}" if bergerak else ""),
-                     "w": f.shape[1], "h": f.shape[0], "gt": None,
-                     "pred": [[k, *map(float, d)] for k in ("daun", "mark") for d in h[k]]})
-    semua = [x for x in baca_json("ketahanan_foto.json", []) if (x["kode"], x["uji"]) != (kode, no)] + baru
-    tulis_json("ketahanan_foto.json", semua)
-    return baru
+    for f in FOTO.glob(f"{kode}_{no:02d}_{jenis}_*.jpg"):          # sisa percobaan yang diulang
+        f.unlink()
+    lembar, total = np.full((3 * 270, 2 * 320, 3), 40, np.uint8), 0
+    for i, f in enumerate(foto):
+        cv2.imwrite(str(FOTO / f"{kode}_{no:02d}_{jenis}_{i + 1}.jpg"), f, [cv2.IMWRITE_JPEG_QUALITY, 95])
+        kotak = det(f, "kunci")["daun"]
+        total += len(kotak)
+        sk = 320 / f.shape[1]
+        g = cv2.resize(f, (320, round(f.shape[0] * sk)))[:240]
+        for q, x1, y1, x2, y2 in kotak:
+            cv2.rectangle(g, (int(x1 * sk), int(y1 * sk)), (int(x2 * sk), int(y2 * sk)), (40, 200, 40), 2)
+            cv2.putText(g, f"{q:.2f}", (int(x1 * sk), max(12, int(y1 * sk) - 4)), cv2.FONT_HERSHEY_SIMPLEX, 0.45,
+                        (40, 200, 40), 1, cv2.LINE_AA)
+        y, x = 270 * (i // 2), 320 * (i % 2)
+        lembar[y + 28:y + 28 + g.shape[0], x:x + 320] = g
+        cv2.putText(lembar, f"foto {i + 1}: {len(kotak)} kotak", (x + 6, y + 20), cv2.FONT_HERSHEY_SIMPLEX, 0.55,
+                    (255, 255, 255), 1, cv2.LINE_AA)
+    n = len(foto)
+    layar.beku = lembar
+    nama = "diam" if jenis == "diam" else "bergerak"
+    print(f"  Foto {nama}: YOLO menemukan {total} kotak daun di {n} foto. Lihat fotonya di browser.")
+    ada = n
+    if jenis != "diam":
+        ada = tanya_jumlah(f"    Di berapa foto daunnya terlihat olehmu? (0-{n}, Enter = {n}): ", n, n)
+    maks = min(total, ada)
+    tp = 0
+    if maks:
+        tp = tanya_jumlah(f"    Berapa kotak yang benar-benar di daun? (0-{maks}, Enter = {maks}): ", maks, maks)
+    layar.beku = None
+    return {"tp": tp, "fp": total - tp, "fn": ada - tp}
+
+
+def hitung_ketahanan():
+    """{kode: baris percobaan}"""
+    d = baca_csv("ketahanan.csv")
+    return {k: [b for b in d if b.get("kode") == k] for k in KONDISI}
+
+
+def tampil_ketahanan():
+    """Cetak Tabel 4.6, isi paragraf, dan data untuk diagram batang."""
+    from motor import ke_duty
+    per, info = hitung_ketahanan(), baca_json("ketahanan_info.json", {})
+    if not any(per.values()):
+        print("Belum ada data ketahanan. Jalankan: python ambil_data.py ketahanan")
+        return
+
+    def lux(k):
+        return f"{info[k]:g} lux" if k in info else "... lux"
+
+    def pwm(v):
+        return f"PWM {100 * ke_duty(v):.0f}%"
+    isi = [("Pencahayaan", f"Terang ({lux('acuan')})", "acuan", "diam"), ("", f"Redup ({lux('redup')})", "redup", "diam"),
+           ("Jarak target", "50 cm", "acuan", "diam"), ("", "1 m", "jarak100", "diam"), ("", "2 m", "jarak200", "diam"),
+           *(("Resolusi kamera" if not i else "", f"{w} x {h}", k, "diam")
+             for i, ((w, h), k) in enumerate(zip(RESOLUSI, ("acuan", "res2", "res3")))),
+           ("Gangguan", str(info.get("gangguan", "...")), "gangguan", "diam"),
+           ("Kecepatan", pwm(KECEPATAN["lambat"]) + " (rendah)", "lambat", "gerak"),
+           ("", pwm(C.SPEED_KERUK) + " (sedang)", "acuan", "gerak"), ("", pwm(KECEPATAN["cepat"]) + " (tinggi)", "cepat", "gerak")]
+    lebar = [15, 26, 9, 6, 8]
+    garis = "+" + "+".join("-" * (w + 2) for w in lebar) + "+"
+    print("\nTABEL 4.6  HASIL PENGUJIAN KETAHANAN SISTEM   (catat ke laporan)\n" + garis)
+    print("| " + " | ".join(f"{v:<{w}}" for v, w in zip(["Faktor", "Variasi", "Precision", "Recall", "Berhasil"], lebar)) + " |\n" + garis)
+    data, recall = [], {}
+    for faktor, nama, k, jenis in isi:
+        tp, fp, fn = (sum(int(b[f"{x}_{jenis}"]) for b in per[k] if b.get(f"{x}_{jenis}", "") != "") for x in ("tp", "fp", "fn"))
+        pr, re = (tp / (tp + fp) if tp + fp else None), (tp / (tp + fn) if tp + fn else None)
+        jalan = [b for b in per[k] if b["berhasil"] != ""]
+        ok = f"{sum(b['berhasil'] == '1' for b in jalan)}/{len(jalan)}" if jalan else "-"
+        recall[k, jenis] = re
+        nilai = ["-" if v is None else koma(v, 2) for v in (pr, re)] + [ok]
+        print("| " + " | ".join(f"{v[:w]:<{w}}" for v, w in zip([faktor, nama] + nilai, lebar)) + " |")
+        data.append(f"  {nama} | {' | '.join(nilai)} | TP {tp} FP {fp} FN {fn}")
+    print(garis)
+    print("  Terang, 50 cm, dan resolusi pertama memakai percobaan yang sama (kondisi acuan). PWM sedang = foto bergerak acuan.\n"
+          "  '-' di Precision = YOLO tidak menemukan kotak sama sekali.")
+    print("\nISI PARAGRAF DI BAWAH GAMBAR 4.6")
+    r = ["-" if recall[k, "diam"] is None else koma(recall[k, "diam"], 2) for k in ("acuan", "redup", "gangguan")]
+    print(f"  recall terang -> redup : {r[0]} menjadi {r[1]}\n  gangguan               : {info.get('gangguan', '-')} (recall {r[2]})\n"
+          f"  dampak yang diamati    : {info.get('dampak', '-')}")
+    print("\nDATA DIAGRAM BATANG GAMBAR 4.6   (variasi | precision | recall | berhasil | jumlah kotak)")
+    print("\n".join(data))
+    print("  keterangan gagal: " + ("; ".join(f"{k} {b['nomor']}: {b['keterangan']}" for k in per for b in per[k]
+                                             if b["berhasil"] == "0") or "tidak ada"))
+    print("=" * len(garis) + "\nUntuk diagram batang: salin semua teks dari TABEL 4.6 sampai sini, lalu kirim ke Claude.")
+    kurang = [f"{k} {len(per[k])}/{JUMLAH_UJI}" for k in KONDISI if len(per[k]) < JUMLAH_UJI]
+    if kurang:
+        print("Belum lengkap: " + ", ".join(kurang))
 
 
 def ketahanan(a):
-    if not a.kode:
-        n = hitung_ketahanan()
-        print("Pilih satu variasi:  python ambil_data.py ketahanan <kode>\n")
-        for k, (faktor, ket, jalan) in VARIASI.items():
-            print(f"  {k:11s} {n[k][0]:2d}/{JUMLAH_UJI} percobaan | {faktor:16s} {ket}")
+    if a.hasil:
+        tampil_ketahanan()
         return
-    if a.kode not in VARIASI:
-        raise SystemExit(f"Kode tidak dikenal: {a.kode}. Pilihan: {', '.join(VARIASI)}")
-    kode = a.kode
-    faktor, ket, jalan = VARIASI[kode]
-    jalan = jalan and not a.tanpa_jalan
-    bergerak = kode.startswith("pwm_")
-    if bergerak and not jalan:
-        raise SystemExit("Variasi kecepatan harus dijalankan: fotonya diambil saat robot bergerak.")
-    info_variasi(kode)
-    if bergerak:
-        C.SPEED_DEKATI = KECEPATAN[kode[4:]]
-    if kode.startswith("res"):
-        C.FRAME_W, C.FRAME_H = RESOLUSI[int(kode[3]) - 1]
-
+    if a.kode and a.kode not in KONDISI:
+        raise SystemExit(f"Kondisi tidak dikenal: {a.kode}. Pilihan: {', '.join(KONDISI)}")
+    if a.nomor and not a.kode:
+        raise SystemExit("Tulis juga kondisinya, misalnya: python ambil_data.py ketahanan redup --nomor 3")
+    lama = baca_csv("ketahanan.csv")
+    if lama and (a.baru or "tp_diam" not in lama[0]):
+        cadangan = DATA / time.strftime("ketahanan_lama_%Y%m%d_%H%M%S")
+        cadangan.mkdir(parents=True)
+        for nama in ("ketahanan.csv", "ketahanan_info.json", "ketahanan_foto.json", "ketahanan_foto"):
+            if (DATA / nama).exists():
+                os.replace(DATA / nama, cadangan / nama)
+        print(f"Data lama dipindah ke {cadangan}")
     from deteksi_latar import DeteksiLatar, Detektor
-    from gerak import Gerak
+    from gerak import Gerak, cm_per_detik
     from kamera import Kamera
-    from motor import Motor, MotorDummy
+    from motor import Motor
     from servo import PanTilt
+    C.COCO_MODEL = None                                  # hanya daun yang diuji
+    jarak = C.KERUK_S * C.KERUK_CM_S                     # jarak menyerok dibuat sama untuk semua kecepatan
+    laju = {k: cm_per_detik(v) for k, v in KECEPATAN.items()}
+    laju["sedang"], sedang = C.KERUK_CM_S, C.SPEED_KERUK
+    asli = (C.FRAME_W, C.FRAME_H)
     det = Detektor()
     latar = DeteksiLatar(det)
+    C.FRAME_W, C.FRAME_H = RESOLUSI[0]
     kamera = Kamera(C.CAMERA_INDEX, C.FRAME_W, C.FRAME_H, C.CAMERA_FPS)
-    f = kamera.read()
-    if f is None or (f.shape[1], f.shape[0]) != (C.FRAME_W, C.FRAME_H):
-        kamera.close()
-        raise SystemExit(f"Kamera tidak bisa {C.FRAME_W}x{C.FRAME_H} (yang keluar: "
-                         f"{'tidak ada' if f is None else f'{f.shape[1]}x{f.shape[0]}'}). Ganti RESOLUSI di ambil_data.py")
-    motor = Motor() if jalan else MotorDummy()
+    motor = Motor()
     g = Gerak(motor)
     servo = PanTilt()
     layar = Tampilan(kamera, a.stream)
-    print(f"\n{faktor.upper()} — {ket}\n{C.FRAME_W}x{C.FRAME_H}, kecepatan mendekat {C.SPEED_DEKATI}. Tiap percobaan: "
-          + ("robot menyerok sambil difoto." if bergerak else f"{FOTO_PER_UJI} foto" + (", lalu robot menyerok." if jalan else "."))
-          + "\nGeser daun sedikit ke tempat lain tiap percobaan, jaraknya tetap. Jangan berdiri di depan kamera.\n")
+    print(f"""
+KETAHANAN: {len(KONDISI)} kondisi x {JUMLAH_UJI} percobaan. Boleh berhenti kapan saja, nanti dilanjutkan dari yang belum ada.
+  - Letakkan SATU daun saja. Pastikan daun terlihat OLEHMU di gambar browser, walaupun YOLO belum tentu menemukannya.
+  - Beri tanda lakban untuk posisi robot, 50 cm, 1 m, dan 2 m. Tiap percobaan putar atau ganti daunnya, jaraknya tetap.
+  - Jangan cari posisi yang 'terdeteksi'. Tidak terdeteksi juga data.
+  - Robot diam saat mendeteksi, lalu maju menyerok ±{jarak:.0f} cm. Kosongkan lantai di depannya.""")
+    lewati = set()
     try:
         while True:
-            ada = {int(b["uji"]) for b in baca_csv("ketahanan.csv") if b["kode"] == kode}
-            sisa = [a.nomor] if a.nomor else [n for n in range(1, JUMLAH_UJI + 1) if n not in ada]
-            if not sisa:
-                print(f"{kode}: {JUMLAH_UJI} percobaan sudah lengkap. Jangan lupa: python ambil_data.py anotasi")
+            per = hitung_ketahanan()
+            kode = a.kode or next((k for k in KONDISI if k not in lewati and len(per[k]) < JUMLAH_UJI), None)
+            if kode is None:
+                print("\nSemua kondisi sudah selesai." if not lewati else "\nSelesai. Kondisi yang dilewati belum diambil.")
                 break
-            no = sisa[0]
-            layar.status(f"{kode} percobaan {no}")
-            if input(f"[{kode} {no}/{JUMLAH_UJI}] Letakkan daun. Enter = mulai, k = keluar: ").strip().lower() == "k":
-                break
-            time.sleep(1)
-            foto, ok, alasan = [], None, ""
-            try:
-                if not bergerak:
-                    for _ in range(FOTO_PER_UJI):
-                        f = kamera.read(lebih_baru_dari=time.monotonic())
-                        if f is None:
-                            raise RuntimeError("frame kamera tidak datang")
-                        foto.append(f.copy())
-                        time.sleep(0.3)
+            nama, siapkan, foto_diam, jalan, foto_gerak = KONDISI[kode]
+            print(f"\n=== {nama.upper()} ({list(KONDISI).index(kode) + 1} dari {len(KONDISI)}) ===\n  Siapkan: {siapkan}")
+            info_kondisi(kode)
+            # ---- pengaturan kondisi ini
+            C.SPEED_KERUK = KECEPATAN.get(kode, sedang)
+            C.KERUK_CM_S = laju[kode if kode in KECEPATAN else "sedang"]
+            C.KERUK_S = jarak / max(C.KERUK_CM_S, 1.0)
+            w, h = RESOLUSI[{"res2": 1, "res3": 2}.get(kode, 0)]
+            if (w, h) != (C.FRAME_W, C.FRAME_H):
+                layar.beku = kamera.read()                       # tampilan tidak membaca kamera selama diganti
+                time.sleep(0.8)
+                kamera.jalan = False
+                time.sleep(0.2)
+                kamera.close()
+                C.FRAME_W, C.FRAME_H = w, h
+                kamera = layar.kamera = Kamera(C.CAMERA_INDEX, w, h, C.CAMERA_FPS)
+                layar.beku = None
+            f = kamera.read()
+            if f is None or (f.shape[1], f.shape[0]) != (w, h):
+                print(f"  Kamera tidak bisa {w} x {h} (yang keluar: {'tidak ada' if f is None else f'{f.shape[1]} x {f.shape[0]}'}). "
+                      "Kondisi ini dilewati. Ganti RESOLUSI di ambil_data.py.")
+                if a.kode:
+                    break
+                lewati.add(kode)
+                continue
+            keluar = False
+            while not keluar:
+                ada = {int(b["nomor"]) for b in hitung_ketahanan()[kode]}
+                sisa = [a.nomor] if a.nomor else [n for n in range(1, JUMLAH_UJI + 1) if n not in ada]
+                if not sisa:
+                    break
+                no = sisa[0]
+                layar.status(f"{nama} percobaan {no}")
+                j = input(f"\n[{nama} {no}/{JUMLAH_UJI}] Letakkan robot dan daun. Enter = mulai, l = lewati kondisi ini, k = keluar: ").strip().lower()
+                if j in ("k", "l"):
+                    lewati.add(kode)
+                    keluar = True
+                    continue
+                time.sleep(1)
+                diam, gerak, ok, alasan = [], [], None, ""
+                try:
+                    if foto_diam:
+                        for _ in range(FOTO_PER_UJI):
+                            f = kamera.read(lebih_baru_dari=time.monotonic())
+                            if f is None:
+                                raise RuntimeError("frame kamera tidak datang")
+                            diam.append(f.copy())
+                            time.sleep(0.3)
+                    if jalan:
+                        ok, alasan, gerak = jalan_daun(latar, kamera, g, servo, foto_gerak)
+                except KeyboardInterrupt:
+                    g.stop()
+                    print("\n  Dihentikan, percobaan ini tidak disimpan.")
+                    continue
+                berhasil = ""
                 if jalan:
-                    ok, alasan, foto_gerak = jalan_daun(latar, kamera, g, servo, bergerak)
-                    foto = foto_gerak if bergerak else foto
-            except KeyboardInterrupt:
-                g.stop()
-                print("\n  Dihentikan, percobaan ini tidak disimpan.")
-                continue
-            if jalan:
-                print(f"  Robot: {'urutan selesai' if ok else 'BATAL'} ({alasan})")
-                berhasil = tanya_ya("  Daun benar-benar terserok?") if ok else False
-            if input("  Enter = simpan, u = ulangi percobaan ini: ").strip().lower() == "u":
-                continue
-            while latar.sibuk:                           # model dipakai bergantian dengan thread deteksi
-                time.sleep(0.05)
-            baru = simpan_foto(kode, no, foto, det, bergerak)
-            simpan_baris("ketahanan.csv", ["kode", "uji"], {
-                "kode": kode, "uji": no, "berhasil": int(berhasil) if jalan else "", "keterangan": alasan,
-                "foto": len(baru), "waktu": waktu_kini()})
-            print(f"  Tersimpan: {len(baru)} foto, YOLO melihat target di {sum(bool(x['pred']) for x in baru)} foto"
-                  + (f", {'BERHASIL' if berhasil else 'GAGAL'}" if jalan else "") + "\n")
-            if a.nomor:
+                    print(f"  Robot: {'selesai menyerok' if ok else 'TIDAK menyerok (' + alasan + ')'}")
+                    berhasil = int(tanya_ya("  Daunnya benar-benar terserok?")) if ok else 0
+                    if ok and not berhasil:
+                        alasan = "daun tidak terserok"
+                while latar.sibuk:                       # model dipakai bergantian dengan thread deteksi
+                    time.sleep(0.05)
+                b = {"kode": kode, "nomor": no, "berhasil": berhasil, "keterangan": "" if berhasil == 1 else alasan}
+                for jenis, foto in (("diam", diam), ("gerak", gerak)):
+                    r = periksa_foto(kode, no, jenis, foto, det, layar) if foto else {"tp": "", "fp": "", "fn": ""}
+                    b.update({f"{x}_{jenis}": v for x, v in r.items()})
+                if foto_gerak and not gerak:
+                    print("  Robot tidak maju, jadi tidak ada foto bergerak di percobaan ini.")
+                if input("  Enter = simpan, u = ulangi (hanya kalau salah pasang / terganggu): ").strip().lower() == "u":
+                    continue
+                simpan_baris("ketahanan.csv", ["kode", "nomor"], {**b, "waktu": waktu_kini()})
+                print("  Tersimpan." + ("" if berhasil == "" else " BERHASIL" if berhasil else " GAGAL"))
+                if a.nomor:
+                    keluar = True
+            info = baca_json("ketahanan_info.json", {})
+            if kode == "gangguan" and "dampak" not in info and len(hitung_ketahanan()[kode]) >= JUMLAH_UJI:
+                dampak = input("\n  Dampak gangguan yang kamu lihat (misalnya: daun bergeser sehingga serokan meleset): ").strip()
+                if dampak:
+                    tulis_json("ketahanan_info.json", {**info, "dampak": dampak})
+            if a.kode or (keluar and j == "k"):
                 break
     finally:
         g.stop()
@@ -877,90 +1146,8 @@ def ketahanan(a):
         latar.close()
         servo.close()
         kamera.close()
-
-
-def hitung_ketahanan():
-    """{kode: (percobaan, foto, foto belum dianotasi)}"""
-    uji, foto = baca_csv("ketahanan.csv"), baca_json("ketahanan_foto.json", [])
-    return {k: (sum(b["kode"] == k for b in uji), sum(x["kode"] == k for x in foto),
-                sum(x["kode"] == k and x["gt"] is None for x in foto)) for k in VARIASI}
-
-
-# ------------------------------------------------------------------ 5. ANOTASI di browser
-HALAMAN_ANOTASI = """<!doctype html><html><head><meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1"><title>Anotasi foto</title>
-<style>body{margin:0;background:#111;color:#eee;font-family:sans-serif;text-align:center}
-canvas{width:100%;max-width:900px;background:#000;touch-action:none;cursor:crosshair}
-button{font-size:18px;padding:10px 16px;margin:4px;border:0;border-radius:8px;color:#fff;background:#455a64}
-#daun.a{background:#2e7d32}#mark.a{background:#c62828}#simpan{background:#1565c0}#st{margin:8px;font-size:16px}
-small{color:#aaa}</style></head><body><div id="st">memuat...</div>
-<div><button id="daun" class="a">daun</button><button id="mark">mark</button><button id="hapus">hapus kotak terakhir</button>
-<button id="simpan">SIMPAN &rarr; berikutnya</button></div><canvas id="c"></canvas>
-<p><small>Tarik kotak pas di tepi SETIAP daun dan mark yang terlihat olehmu. Tidak ada satu pun? Langsung SIMPAN.<br>
-Hasil YOLO sengaja tidak ditampilkan supaya penandaanmu tidak terpengaruh.</small></p>
-<script>
-const $=i=>document.getElementById(i),c=$('c'),g=c.getContext('2d');let k='daun',b=[],im=null,d=null,mulai=null,now=null;
-const W={daun:'#00e676',mark:'#ff5252'};
-async function cmd(o){return (await fetch('/cmd',{method:'POST',body:JSON.stringify(o)})).json()}
-function gbr(){if(!im)return;g.drawImage(im,0,0,c.width,c.height);const s=c.width/d.w;g.lineWidth=2;g.font='16px sans-serif';
- for(const x of b.concat(mulai&&now?[[k,...rapi()]]:[])){g.strokeStyle=g.fillStyle=W[x[0]];
- g.strokeRect(x[1]*s,x[2]*s,(x[3]-x[1])*s,(x[4]-x[2])*s);g.fillText(x[0],x[1]*s+3,Math.max(16,x[2]*s-4))}}
-function rapi(){return [Math.min(mulai[0],now[0]),Math.min(mulai[1],now[1]),Math.max(mulai[0],now[0]),Math.max(mulai[1],now[1])]}
-function pos(e){const r=c.getBoundingClientRect();return [Math.min(d.w,Math.max(0,(e.clientX-r.left)/r.width*d.w)),
- Math.min(d.h,Math.max(0,(e.clientY-r.top)/r.height*d.h))]}
-function muat(r){if(r.error){$('st').textContent='ERROR: '+r.error;return}d=r;b=[];im=null;
- if(r.selesai){$('st').textContent='SELESAI, semua foto sudah ditandai. Tekan Ctrl+C di terminal, lalu: python olah_data.py';g.clearRect(0,0,c.width,c.height);return}
- $('st').textContent=r.judul+'  |  sisa '+r.sisa;const i=new Image();i.onload=()=>{c.width=900;c.height=Math.round(900*r.h/r.w);im=i;gbr()};i.src=r.gambar}
-c.onpointerdown=e=>{if(!im)return;mulai=now=pos(e);c.setPointerCapture(e.pointerId)};
-c.onpointermove=e=>{if(mulai){now=pos(e);gbr()}};
-c.onpointerup=()=>{if(!mulai)return;const r=rapi();if(r[2]-r[0]>2&&r[3]-r[1]>2)b.push([k,...r]);mulai=null;gbr()};
-for(const n of ['daun','mark'])$(n).onclick=()=>{k=n;$('daun').className=n=='daun'?'a':'';$('mark').className=n=='mark'?'a':''};
-$('hapus').onclick=()=>{b.pop();gbr()};
-$('simpan').onclick=async()=>{if(!im)return;im=null;muat(await cmd({aksi:'simpan',grup:d.grup,kotak:b}))};
-cmd({aksi:'ambil'}).then(muat);
-</script></body></html>""".encode()
-
-
-def anotasi(a):
-    from stream import MjpegStream
-    if a.ulang:                                          # tandai ulang satu variasi
-        d = baca_json("ketahanan_foto.json", [])
-        for x in d:
-            if x["kode"] == a.ulang:
-                x["gt"] = None
-        tulis_json("ketahanan_foto.json", d)
-    if not baca_json("ketahanan_foto.json", []):
-        raise SystemExit("Belum ada foto. Ambil dulu: python ambil_data.py ketahanan <kode>")
-
-    def berikut():
-        belum = [x for x in baca_json("ketahanan_foto.json", []) if x["gt"] is None]
-        if not belum:
-            return {"selesai": True}
-        x = belum[0]
-        b64 = base64.b64encode((FOTO / x["file"]).read_bytes()).decode()
-        return {"grup": x["grup"], "w": x["w"], "h": x["h"], "sisa": len({y["grup"] for y in belum}),
-                "judul": f"{x['kode']} percobaan {x['uji']}", "gambar": "data:image/jpeg;base64," + b64}
-
-    def perintah(d):
-        if d.get("aksi") == "simpan":
-            semua = baca_json("ketahanan_foto.json", [])
-            kotak = [[str(k[0]), *(round(float(v), 1) for v in k[1:5])] for k in d["kotak"] if k[0] in ("daun", "mark")]
-            for x in semua:
-                if x["grup"] == d["grup"]:               # robot diam: 5 foto satu percobaan = letak daun yang sama
-                    x["gt"] = kotak
-            tulis_json("ketahanan_foto.json", semua)
-        return berikut()
-
-    s = MjpegStream(a.stream or 8080, halaman=HALAMAN_ANOTASI, perintah=perintah)
-    s.status = "anotasi"
-    print("Buka alamat di atas di laptop, tandai daun dan mark di tiap foto. Ctrl+C kalau sudah selesai.")
-    try:
-        while True:
-            time.sleep(1)
-    except KeyboardInterrupt:
-        print(f"\nBelum ditandai: {sum(x['gt'] is None for x in baca_json('ketahanan_foto.json', []))} foto")
-    finally:
-        s.close()
+        (C.FRAME_W, C.FRAME_H), C.SPEED_KERUK = asli, sedang
+        tampil_ketahanan()
 
 
 # ------------------------------------------------------------------ ringkasan
@@ -972,15 +1159,15 @@ def daftar():
     d = baca_csv("kendali.csv")
     print("  3. kendali     " + ", ".join(f"{m} {sum(b['mode'] == m for b in d)}/{JUMLAH_UJI_KENDALI}" for m in ("P", "PID")))
     print("  4. ketahanan")
-    for kode, (uji, foto, belum) in hitung_ketahanan().items():
-        print(f"       {kode:11s} {uji:2d}/{JUMLAH_UJI} percobaan" + (f", {belum} dari {foto} foto belum dianotasi" if belum else ""))
+    for kode, b in hitung_ketahanan().items():
+        print(f"       {kode:11s} {len(b)}/{JUMLAH_UJI} percobaan")
     print("\nCara pakai: python ambil_data.py -h")
 
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("tabel", nargs="?", choices=["komputasi", "gerak", "kendali", "ketahanan", "anotasi"])
-    ap.add_argument("kode", nargs="?", help="variasi ketahanan")
+    ap.add_argument("tabel", nargs="?", choices=["komputasi", "gerak", "kendali", "statistik", "ketahanan"])
+    ap.add_argument("kode", nargs="?", help="kondisi ketahanan")
     ap.add_argument("--detik", type=float, default=KOMPUTASI_S)
     ap.add_argument("--mode", choices=["P", "PID"])
     ap.add_argument("--nomor", type=int)
@@ -988,10 +1175,8 @@ def main():
     ap.add_argument("--coco", action="store_true", help="kendali: jalankan COCO juga, seperti di main.py")
     ap.add_argument("--tanpa-coco", action="store_true", help=argparse.SUPPRESS)      # sekarang sudah bawaan
     ap.add_argument("--conf", type=float, default=KENDALI_CONF, help="kendali: keyakinan minimal target")
-    ap.add_argument("--hasil", action="store_true", help="kendali: tampilkan hasil saja, robot tidak bergerak")
-    ap.add_argument("--baru", action="store_true", help="kendali: mulai dari nol, data lama dipindah ke cadangan")
-    ap.add_argument("--tanpa-jalan", action="store_true")
-    ap.add_argument("--ulang", metavar="KODE", choices=list(VARIASI), help="anotasi: tandai ulang satu variasi")
+    ap.add_argument("--hasil", action="store_true", help="kendali / ketahanan: tampilkan hasil saja, robot tidak bergerak")
+    ap.add_argument("--baru", action="store_true", help="kendali / ketahanan: mulai dari nol, data lama dipindah ke cadangan")
     ap.add_argument("--stream", type=int, default=8080, metavar="PORT")
     a = ap.parse_args()
     if a.nomor is not None and not 1 <= a.nomor <= JUMLAH_UJI:
@@ -1000,7 +1185,7 @@ def main():
         daftar()
         return
     try:
-        {"komputasi": komputasi, "gerak": gerak_ukur, "kendali": kendali, "ketahanan": ketahanan, "anotasi": anotasi}[a.tabel](a)
+        {"komputasi": komputasi, "gerak": gerak_ukur, "kendali": kendali, "statistik": statistik, "ketahanan": ketahanan}[a.tabel](a)
     except (KeyboardInterrupt, EOFError):
         print("\nBerhenti. Data yang sudah tersimpan aman.")
 
