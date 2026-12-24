@@ -51,10 +51,12 @@ KOMPUTASI_S = 60                    # lama pengukuran tiap keadaan robot (detik)
 RESOLUSI = [(320, 240), (640, 480), (160, 120)]                 # baris Resolusi kamera 1, 2, 3
 KECEPATAN = {"rendah": 10, "sedang": 20, "tinggi": 40}          # SPEED_DEKATI untuk baris Kecepatan
 FOTO_PER_UJI = 5                    # foto tiap percobaan untuk Precision / Recall
-BATAS_BERHASIL_CM = 10              # kendali: berhasil = sampai di target DAN simpangan akhir <= ini
-KENDALI_CONF = 0.25                 # kendali: keyakinan minimal target (lebih rendah dari config.py supaya terlihat dari jauh)
-KENDALI_MAKS_S = 25                 # kendali: lebih lama dari ini -> gagal
-KENDALI_HILANG_S = 4                # kendali: target tidak terlihat selama ini -> gagal
+BATAS_BERHASIL_CM = 5               # kendali: berhasil = sampai di dekat target DAN simpangan akhir <= ini
+KENDALI_CONF = 0.25                 # kendali: keyakinan minimal target (lebih rendah dari config.py supaya lebih mudah terlihat)
+KENDALI_SPEED = 5                   # kendali: kecepatan maju. Lama tiap maju = JELAJAH_MAJU_S, sama dengan saat menjelajah
+DEKAT_LANGKAH_MAKS = 8              # kendali: paling banyak sekian kali maju
+DEKAT_BESAR = 1.8                   # kendali: berhenti kalau target tampak sekian kali lebih lebar dari awal (50 cm -> ±28 cm)
+DEKAT_PUTAR_MAKS = 30               # kendali: putaran badan terbesar tiap langkah (derajat)
 
 VARIASI = {   # kode: (faktor, keterangan yang harus disiapkan, robot dijalankan?)
     "terang": ("Pencahayaan", "lampu terang, daun ±1 m di depan kamera", True),
@@ -316,85 +318,148 @@ def gerak_ukur(a):
 
 
 # ------------------------------------------------------------------ 3. KENDALI P DAN PID
-def jalan_kendali(mode, target, latar, kamera, g, mode_yolo):
-    """Robot maju mendekati target dengan P atau PID, perhitungannya sama dengan otak.py.
-    -> (ringkasan, log tiap deteksi)"""
-    from kendali import buat_pengendali, ke_perintah
-    from otak import sudut_x
-    pid = buat_pengendali(mode)
-    latar.mode, log = mode_yolo, []
-    dasar = C.SPEED_DEKATI
-    x_lama = None                                        # target yang sama diikuti terus, kotak salah di tempat lain diabaikan
+class Mata:
+    """Membaca error arah target dari gambar saat robot diam."""
 
-    def deteksi(t_min, t_lama):
-        f = kamera.read(lebih_baru_dari=t_lama)
-        if f is None:
-            raise RuntimeError("frame kamera tidak datang")
-        latar.kirim(f, kamera.t)
-        h = latar.ambil()
-        if h is None or h["mode"] != mode_yolo or h["t_frame"] < t_min:
-            return None, kamera.t
-        return h, kamera.t
+    def __init__(self, target, latar, kamera, mode_yolo):
+        self.target, self.latar, self.kamera, self.mode = target, latar, kamera, mode_yolo
+        self.x = None                                        # letak terakhir: target yang sama diikuti terus
 
-    t_siap, t_lama = time.monotonic(), 0.0               # robot diam: target harus terlihat dulu
-    while True:
-        h, t_lama = deteksi(t_siap, t_lama)
-        if h and h[target]:
-            break
-        if time.monotonic() - t_siap > 10:
-            return None, []
-    _, x1, _, x2, y2 = max(h[target])                        # keyakinan tertinggi
-    x_lama = (x1 + x2) / 2
-    e_diam = sudut_x((x1 + x2) / 2, h["W"], h["H"])          # error awal, diukur sebelum robot bergerak
-    if y2 >= C.MARK_Y_DEKAT * h["H"]:
-        return {"alasan": "terlalu dekat"}, []
-    print(f"  {'t (s)':>7} {'error (°)':>10} {'motor kiri':>11} {'motor kanan':>12}\n"
-          f"  {koma(0, 2):>7} {koma(e_diam, 1, True):>10} {'diam':>11} {'diam':>12}", flush=True)
-    t0 = t_lihat = time.monotonic()
-    alasan, reset, hilang = None, 0, False
-    g.kontinu(dasar, dasar)
-    try:
-        while alasan is None:
-            h, t_lama = deteksi(t0, t_lama)
-            now = time.monotonic()
-            if h and h[target]:
-                _, x1, y1, x2, y2 = min(h[target], key=lambda k: abs((k[1] + k[3]) / 2 - x_lama))
-                x_lama = (x1 + x2) / 2
-                if y2 >= C.MARK_Y_DEKAT * h["H"]:
-                    alasan = "sampai"
-                e = sudut_x((x1 + x2) / 2, h["W"], h["H"])
-                w = pid.update(e, h["t_frame"])
-                u = ke_perintah(w)
-                if len(log) and pid.terakhir["dt"] == 0:
-                    reset += 1                               # I dan D dimulai ulang karena jarak antar deteksi terlalu lama
-                if alasan is None:
-                    g.kontinu(dasar + u, dasar - u)
-                log.append({"t": round(h["t_frame"] - t0, 3), "e_deg": round(e, 3), **{
-                    k: round(pid.terakhir[k], 3) for k in ("p", "i", "d", "u", "dt")},
-                    "u_motor": round(u, 2), "kiri": round(dasar + u, 2), "kanan": round(dasar - u, 2),
-                    "y_bawah": round(y2 / h["H"], 3)})
-                b = log[-1]
-                print(f"  {koma(b['t'], 2):>7} {koma(e, 1, True):>10} {koma(b['kiri'], 1):>11} {koma(b['kanan'], 1):>12}"
-                      + ("   sampai" if alasan else ""), flush=True)
-                t_lihat, hilang = now, False
-            elif now - t_lihat > C.KENDALI_TARGET_HILANG_S and not hilang:
-                pid.reset()                                  # sama dengan otak.py: koreksi dinolkan, maju lurus
-                g.kontinu(dasar, dasar)
+    def lihat(self, t_min, batas_s):
+        """Rata-rata 2 deteksi dari frame sesudah t_min -> (error derajat, lebar piksel, waktu frame) atau None."""
+        from otak import sudut_x
+        self.latar.mode = self.mode
+        t_lama, baca = t_min, []
+        while len(baca) < 2 and time.monotonic() - t_min < batas_s:
+            f = self.kamera.read(lebih_baru_dari=t_lama)
+            if f is None:
+                raise RuntimeError("frame kamera tidak datang")
+            t_lama = self.kamera.t
+            self.latar.kirim(f, t_lama)
+            h = self.latar.ambil()
+            if h is None or h["mode"] != self.mode or h["t_frame"] < t_min or not h[self.target]:
+                continue
+            b = max(h[self.target]) if self.x is None else \
+                min(h[self.target], key=lambda k: abs((k[1] + k[3]) / 2 - self.x))
+            x = (b[1] + b[3]) / 2
+            baca.append((sudut_x(x, h["W"], h["H"]), b[3] - b[1], h["t_frame"], x))
+        if not baca:
+            return None
+        self.x = baca[-1][3]
+        return statistics.mean(b[0] for b in baca), statistics.mean(b[1] for b in baca), baca[-1][2]
+
+
+def gerak_tunggu(g, *aksi):
+    """Jalankan aksi sampai selesai -> waktu paling awal gambar boleh dipakai (robot dan kamera sudah diam)."""
+    g.jalankan(*aksi)
+    while g.sibuk:
+        time.sleep(0.005)
+    return time.monotonic() + C.JEDA_KAMERA_S
+
+
+def aksi_putar(arah, detik):
+    """Putar di tempat selama 'detik'. arah > 0 = kanan. w diisi supaya gerak.py tidak memberi sentakan awal."""
+    v = C.SPEED_PUTAR * (1 if arah > 0 else -1)
+    return {"nama": "putar kecil", "kiri": v, "kanan": -v, "durasi": detik, "v": 0.0, "w": math.copysign(1.0, arah)}
+
+
+def kalibrasi_putar(mata, g):
+    """Ukur dengan kamera: motor menyala berapa detik -> badan berputar berapa derajat. -> [[derajat, detik], ...]"""
+    print("  Kalibrasi putaran kecil: robot bergoyang kiri-kanan ±1 menit, jangan disentuh.", flush=True)
+    r = mata.lihat(time.monotonic(), 10)
+    if r is None:
+        return None
+    e, titik, mati = r[0], [], 0.0
+    for ms in range(20, 321, 20):
+        ukur, hilang = [], False
+        for _ in range(2):
+            arah = 1 if e > 0 else -1                        # selalu menuju tengah gambar, supaya target tidak hilang
+            r = mata.lihat(gerak_tunggu(g, aksi_putar(arah, ms / 1000)), 5)
+            if r is None:                                    # kebablasan sampai target keluar gambar -> putar balik
                 hilang = True
-            if alasan is None and now - t_lihat > KENDALI_HILANG_S:
-                alasan = "target hilang"
-            if alasan is None and now - t0 > KENDALI_MAKS_S:
-                alasan = "terlalu lama"
+                mata.x = None
+                r = mata.lihat(gerak_tunggu(g, aksi_putar(-arah, ms / 1000)), 5)
+                if r is None:
+                    print("  Target hilang saat kalibrasi.")
+                    return None
+                e = r[0]
+                break
+            ukur.append((e - r[0]) * arah)
+            e = r[0]
+        if hilang:
+            break
+        d = statistics.mean(ukur)
+        print(f"    motor {ms:3d} ms -> {koma(d, 1)}°", flush=True)
+        if d < 1.0:
+            mati = ms / 1000
+            continue
+        if not titik or d > titik[-1][0] + 0.3:
+            titik.append([round(d, 2), ms / 1000])
+        if d >= 14:
+            break
+    if not titik:
+        print("  Robot tidak berputar atau putarannya tidak terukur. Cek baterai, dan pastikan robot di lantai.")
+        return None
+    return [[0.0, min(mati, titik[0][1])]] + titik
+
+
+def detik_putar(titik, derajat):
+    """Lama motor menyala untuk putaran ini, interpolasi dari hasil kalibrasi_putar."""
+    d = abs(derajat)
+    for (d0, t0), (d1, t1) in zip(titik, titik[1:]):
+        if d <= d1:
+            return t0 + (t1 - t0) * (d - d0) / (d1 - d0)
+    return titik[-1][1] + (d - titik[-1][0]) / max(float(C.PUTAR_DERAJAT_S), 1.0)
+
+
+def jalan_dekat(mode, mata, g, titik):
+    """Uji P / PID dari jarak ±50 cm, langkah demi langkah:
+      robot DIAM -> baca error arah -> P / PID menghitung putaran badan -> putar -> maju sebentar -> DIAM -> baca lagi ...
+    Kamera hanya dibaca saat robot diam.
+    Pengendali dan Kp/Ki/Kd sama dengan otak.py. Satu langkah dihitung 1 detik, jadi output (derajat/detik) = derajat putaran.
+    Selesai kalau target tampak DEKAT_BESAR kali lebih lebar (jarak tinggal kira-kira setengahnya).
+    -> (ringkasan, log tiap langkah)"""
+    import gerak as G
+    from kendali import buat_pengendali
+    pid = buat_pengendali(mode)
+    mata.x = None
+    r = mata.lihat(time.monotonic(), 10)
+    if r is None:
+        return None, []
+    e, lebar0, t0 = r
+    print(f"  {'langkah':>7} {'t (s)':>7} {'error (°)':>10} {'putar badan (°)':>16}", flush=True)
+    log, semua, alasan, besar, t = [], [e], None, 1.0, 0.0
+    try:
+        for n in range(DEKAT_LANGKAH_MAKS + 1):
+            u = max(-DEKAT_PUTAR_MAKS, min(DEKAT_PUTAR_MAKS, pid.update(e, float(n))))
+            if besar >= DEKAT_BESAR:
+                alasan = "sampai"
+            elif n == DEKAT_LANGKAH_MAKS:
+                alasan = "langkah habis"
+            if n:
+                log.append({"t": round(t, 3), "e_deg": round(e, 3), **{k: round(pid.terakhir[k], 3) for k in ("p", "i", "d", "u", "dt")},
+                            "putar_deg": 0.0 if alasan else round(u, 2), "besar": round(besar, 2)})
+            print(f"  {n:>7} {koma(t, 1):>7} {koma(e, 1, True):>10} {'selesai' if alasan else koma(u, 1, True):>16}", flush=True)
+            if alasan:
+                break
+            v = KENDALI_SPEED
+            putar = [aksi_putar(u, detik_putar(titik, u)), G.diam(0.15)] if abs(u) >= 1 else []
+            siap = gerak_tunggu(g, *putar, {"nama": "maju selangkah", "kiri": v, "kanan": v, "durasi": C.JELAJAH_MAJU_S,
+                                            "v": G.cm_per_detik(v), "w": 0.0})
+            r = mata.lihat(siap, 5)
+            if r is None:                                    # terlalu dekat / keluar gambar
+                alasan = "sampai" if besar >= 1.4 else f"{mata.target} hilang"
+                print(f"  {mata.target} sudah tidak terlihat, robot berhenti.")
+                break
+            e, t, besar = r[0], r[2] - t0, r[1] / max(lebar0, 1.0)
+            semua.append(e)
     finally:
         g.stop()
-    waktu = time.monotonic() - t0
-    if not log:
+    if len(semua) < 3:
         return None, []
-    dt = [b["t"] - a["t"] for a, b in zip(log, log[1:])]
-    return {"rmse_deg": round(math.sqrt(statistics.mean(x["e_deg"] ** 2 for x in log)), 3), "waktu_s": round(waktu, 2),
-            "sampai": int(alasan == "sampai"), "alasan": alasan, "e_awal": round(e_diam, 3), "e_akhir": log[-1]["e_deg"],
-            "n_deteksi": len(log),
-            "dt_rata": round(statistics.mean(dt), 2) if dt else "", "reset": reset}, log
+    return {"rmse_deg": round(math.sqrt(statistics.mean(x * x for x in semua)), 3), "waktu_s": round(t, 2),
+            "sampai": int(alasan in ("sampai", "langkah habis")), "alasan": alasan, "e_awal": round(semua[0], 3),
+            "e_akhir": round(semua[-1], 3), "n_deteksi": len(semua), "dt_rata": round(t / (len(semua) - 1), 2), "reset": 0}, log
 
 
 def koma(v, n=2, tanda=False):
@@ -475,7 +540,7 @@ def tampil_kendali():
             if n in per[m]:
                 print(f"  {m} {n} | " + " ".join(f"{t:.2f}:{e:.1f}" for t, e in deret_error(m, per[m][n])))
     b = data[-1]
-    print(f"  pengaturan | target {b['target']}, kecepatan {b['kecepatan']}, COCO {'ya' if b['yolo'] == 'dekati' else 'tidak'}, conf {b.get('conf', '-')}, "
+    print(f"  pengaturan | target {b['target']}, kecepatan {b['kecepatan']}, COCO {'ya' if b['yolo'] == 'dekati' else 'tidak'}, conf {b.get('conf', '-')}, cara {b.get('cara', '-')}, "
           + ", ".join(f"{m} Kp {x['kp']} Ki {x['ki']} Kd {x['kd']}" for m in per for x in list(per[m].values())[-1:]))
     print("=" * len(garis))
     print("Untuk grafik: salin semua teks dari TABEL 4.4 sampai baris 'pengaturan', lalu kirim ke Claude.")
@@ -487,9 +552,8 @@ def tampil_kendali():
         print("Simpangan belum diisi: " + ", ".join(kosong))
 
 
-def pantau(judul, target, latar, kamera, layar, mode_yolo, lurus=False):
-    """Status target tampil terus di satu baris terminal sampai kamu menekan Enter.
-    lurus=True: cek arah kamera (target harus di 0°). -> "ok" | "l" (lewati) | "k" (keluar)"""
+def pantau(judul, target, latar, kamera, layar, mode_yolo):
+    """Status target tampil terus di satu baris terminal sampai kamu menekan Enter. -> "ok" | "k" (keluar)"""
     from otak import sudut_x
     print(judul, flush=True)
     latar.mode, t_lama, riwayat = mode_yolo, 0.0, []     # riwayat: 4 deteksi terakhir (None = tidak terlihat)
@@ -504,7 +568,7 @@ def pantau(judul, target, latar, kamera, layar, mode_yolo, lurus=False):
         h = latar.ambil()
         if h and h["mode"] == mode_yolo and h["t_frame"] >= t0:
             b = max(h[target]) if h[target] else None
-            riwayat = (riwayat + [b and (sudut_x((b[1] + b[3]) / 2, h["W"], h["H"]), b[4] / h["H"], b[0])])[-4:]
+            riwayat = (riwayat + [b and (sudut_x((b[1] + b[3]) / 2, h["W"], h["H"]), b[0])])[-4:]
             if b:
                 layar.kotak = (b[1:], f"{target} {b[0]:.2f}", time.monotonic())
             lihat = [r for r in riwayat if r]
@@ -512,21 +576,8 @@ def pantau(judul, target, latar, kamera, layar, mode_yolo, lurus=False):
                 siap, teks = False, f"[BELUM] {target} TIDAK TERLIHAT -> dekatkan"
                 saran = f"{target} tidak terlihat kamera. Dekatkan {target} sedikit demi sedikit sampai muncul tulisan [SIAP]"
             else:
-                e, y = statistics.median(r[0] for r in lihat), statistics.median(r[1] for r in lihat)
-                angka = f"arah {koma(e, 1, True)}° | tinggi {100 * y:.0f}% | yakin {koma(lihat[-1][2])}"
-                if lurus:
-                    siap = abs(e) <= 2
-                    sisi = "kanan" if e > 0 else "kiri"
-                    teks = f"[{'LURUS' if siap else 'MIRING'}] {angka}" + ("" if siap else f" -> putar kamera ke {sisi}")
-                    saran = f"kamera belum lurus. Putar kamera sedikit ke {sisi} sampai muncul tulisan [LURUS], atau ketik l untuk melewati"
-                elif y >= C.MARK_Y_DEKAT:
-                    siap, teks = False, f"[BELUM] {angka} -> TUNDUKKAN kamera / jauhkan"
-                    saran = (f"{target} terlalu bawah di gambar ({100 * y:.0f}%, harus di bawah {100 * C.MARK_Y_DEKAT:.0f}%), jadi robot "
-                             f"mengira sudah sampai. TUNDUKKAN kamera sedikit. Kalau {target} kurang dari 1 m, jauhkan juga")
-                else:
-                    siap = True
-                    teks = f"[SIAP] {angka}" + (" | lebih baik lebih jauh" if y >= 0.8 else
-                                                f" | geser {target} ke samping" if abs(e) < 4 else " -> tekan Enter")
+                e, siap = statistics.median(r[0] for r in lihat), True
+                teks = f"[SIAP] {target} terlihat | arah {koma(e, 1, True)}° | yakin {koma(lihat[-1][1])} -> tekan Enter"
             lebar = max(30, shutil.get_terminal_size((80, 24)).columns - 3)
             print("\r  " + teks[:lebar].ljust(lebar), end="", flush=True)
         if select.select([sys.stdin], [], [], 0)[0]:
@@ -534,7 +585,7 @@ def pantau(judul, target, latar, kamera, layar, mode_yolo, lurus=False):
             if not baris:
                 raise EOFError
             j = baris.strip().lower()
-            if j == "k" or (j == "l" and lurus):
+            if j == "k":
                 print()
                 return j
             if siap:
@@ -551,54 +602,63 @@ def kendali(a):
         raise SystemExit("Tulis juga modenya, misalnya: python ambil_data.py kendali --mode PID --nomor 3")
     if a.nomor and a.nomor > JUMLAH_UJI_KENDALI:
         raise SystemExit(f"--nomor untuk kendali 1 sampai {JUMLAH_UJI_KENDALI}")
-    if a.baru and (DATA / "kendali.csv").exists():
-        cadangan = DATA / time.strftime("kendali_lama_%Y%m%d_%H%M%S")
-        cadangan.mkdir(parents=True)
-        for nama in ("kendali.csv", "kendali_log"):
-            if (DATA / nama).exists():
-                os.replace(DATA / nama, cadangan / nama)
-        print(f"Data lama dipindah ke {cadangan}")
     mode_yolo = "dekati" if a.coco else "kunci"
     if not a.coco:
         C.COCO_MODEL = None
     C.CONF_MARK = C.CONF_DAUN = a.conf                   # hanya untuk uji ini, config.py tidak berubah
-    atur = {"target": a.target, "yolo": mode_yolo, "kecepatan": C.SPEED_DEKATI, "conf": a.conf}
+    atur = {"target": a.target, "yolo": mode_yolo, "kecepatan": KENDALI_SPEED, "conf": a.conf,
+            "cara": "maju-diam"}
     penguat = {"P": (C.KP_BELOK_P, 0, 0), "PID": (C.KP_BELOK, C.KI_BELOK, C.KD_BELOK)}
+    baru = a.baru
     for b in baca_csv("kendali.csv"):
         sama = all(str(b.get(k)) == str(v) for k, v in atur.items()) and "e_akhir" in b and \
             tuple(float(b[k]) for k in ("kp", "ki", "kd")) == tuple(map(float, penguat[b["mode"]]))
-        if not sama:
-            raise SystemExit("Data yang sudah ada diambil dengan pengaturan lain (target, COCO, keyakinan, kecepatan, atau Kp/Ki/Kd). "
-                             "P dan PID harus diuji dengan pengaturan yang sama.\n"
-                             "Mulai dari nol: python ambil_data.py kendali --baru   (data lama disimpan, tidak dihapus)")
+        if not sama and not baru:
+            if input("Data yang sudah ada diambil dengan cara / pengaturan lain, jadi tidak bisa digabung.\n"
+                     "Enter = mulai dari nol (data lama disimpan di folder cadangan), k = keluar: ").strip().lower() == "k":
+                return
+            baru = True
+    if baru and (DATA / "kendali.csv").exists():
+        cadangan = DATA / time.strftime("kendali_lama_%Y%m%d_%H%M%S")
+        cadangan.mkdir(parents=True)
+        for nama in ("kendali.csv", "kendali_log", "putar_kecil.json"):
+            if (DATA / nama).exists():
+                os.replace(DATA / nama, cadangan / nama)
+        print(f"Data lama dipindah ke {cadangan}")
     from deteksi_latar import DeteksiLatar, Detektor
     from gerak import Gerak
     from kamera import Kamera
     from motor import Motor
-    print(f"KENDALI P DAN PID | target {a.target} | kecepatan {C.SPEED_DEKATI} | P: Kp {C.KP_BELOK_P} | "
+    print(f"KENDALI P DAN PID | target {a.target} | maju-diam, kecepatan {KENDALI_SPEED} | P: Kp {C.KP_BELOK_P} | "
           f"PID: Kp {C.KP_BELOK}, Ki {C.KI_BELOK}, Kd {C.KD_BELOK}")
     print(f"""
-Siapkan di lantai (HARUS SAMA untuk semua percobaan, beri tanda lakban):
-  - posisi dan arah awal robot
-  - {a.target} di depan robot, sejauh mungkin selama masih [SIAP] (idealnya 150 cm), digeser ±30 cm ke samping
+Siapkan di lantai (posisi SAMA untuk semua percobaan, beri tanda lakban):
+  - {a.target} ±50 cm di depan kamera, digeser ±10 cm ke samping (arah di terminal kira-kira 10°)
+Gerak robot: DIAM dan lihat - putar sedikit - maju {koma(C.JELAJAH_MAJU_S, 1)} detik - DIAM dan lihat lagi ..., sampai ±25-30 cm dari {a.target}.
 Simpangan = jarak samping {a.target} ke garis tengah robot setelah berhenti (cm, selalu positif, diukur dengan penggaris).
-Berhasil = sampai di target dan simpangan paling banyak {BATAS_BERHASIL_CM} cm.
-
-Status {a.target} tampil terus di terminal. Atur posisi sampai muncul [SIAP], lalu tekan Enter.
-  arah   = sudut {a.target} dari depan robot (+ kanan, - kiri)
-  tinggi = letak bagian bawah {a.target} di gambar (0% atas, 100% bawah). Robot berhenti di {100 * C.MARK_Y_DEKAT:.0f}%.
+Berhasil = sampai di dekat target dan simpangan paling banyak {BATAS_BERHASIL_CM} cm.
 """)
     latar = DeteksiLatar(Detektor())
     kamera = Kamera(C.CAMERA_INDEX, C.FRAME_W, C.FRAME_H, C.CAMERA_FPS)
+
+    class GerakHalus(Gerak):                             # 250 Hz: putaran kecil butuh ketelitian beberapa milidetik
+        def _loop(self, dt=0.004):
+            super()._loop(dt)
     motor = Motor()
-    g = Gerak(motor)
+    g = GerakHalus(motor)
     layar = Tampilan(kamera, a.stream)
+    mata = Mata(a.target, latar, kamera, mode_yolo)
+    titik = baca_json("putar_kecil.json", None)
     try:
-        layar.status("cek arah kamera")
-        if pantau(f"CEK KAMERA: letakkan {a.target} TEPAT LURUS di depan robot. Enter = lanjut, l = lewati, k = keluar",
-                  a.target, latar, kamera, layar, mode_yolo, lurus=True) == "k":
-            return
-        print(f"\nSekarang geser {a.target} ±30 cm ke samping, lalu beri tanda lakban.\n")
+        while not titik:
+            if pantau(f"KALIBRASI: letakkan {a.target} ±50 cm LURUS di depan robot, robot di lantai. Enter = mulai, k = keluar",
+                      a.target, latar, kamera, layar, mode_yolo) == "k":
+                return
+            mata.x = None
+            titik = kalibrasi_putar(mata, g)
+            if titik:
+                tulis_json("putar_kecil.json", titik)
+                print(f"  Kalibrasi selesai.\n\nSekarang geser {a.target} ±10 cm ke samping, lalu beri tanda lakban.\n")
         while True:
             data = baca_csv("kendali.csv")
             ada = {m: {int(b["nomor"]) for b in data if b["mode"] == m} for m in ("P", "PID")}
@@ -617,22 +677,16 @@ Status {a.target} tampil terus di terminal. Atur posisi sampai muncul [SIAP], la
                 break
             time.sleep(1)
             try:
-                r, log = jalan_kendali(mode, a.target, latar, kamera, g, mode_yolo)
+                r, log = jalan_dekat(mode, mata, g, titik)
             except KeyboardInterrupt:
                 g.stop()
                 print("\n  Dihentikan, percobaan ini tidak disimpan.")
                 continue
             if r is None:
-                print(f"  {a.target} hilang dari kamera sebelum terbaca lagi. Percobaan tidak disimpan, ulangi.\n")
-                continue
-            if not log:
-                print(f"  {a.target} terlalu bawah di gambar, robot tidak dijalankan. Tundukkan kamera atau jauhkan {a.target}.\n")
+                print(f"  {a.target} terlalu cepat hilang dari kamera. Percobaan tidak disimpan, ulangi.\n")
                 continue
             print(f"  {r['alasan']} | RMSE {koma(r['rmse_deg'])}° | {koma(r['waktu_s'], 1)} s | error {koma(r['e_awal'], 1, True)}° -> "
-                  f"{koma(r['e_akhir'], 1, True)}° | {r['n_deteksi']} deteksi")
-            if r["n_deteksi"] > 2 and r["reset"] >= (r["n_deteksi"] - 1) / 2:
-                print("  PERINGATAN: deteksi terlalu lambat, bagian I dan D terus dimulai ulang, jadi PID bekerja seperti P.\n"
-                      "              Jangan pakai --coco dan tutup halaman browser, lalu ulangi dengan --baru")
+                  f"{koma(r['e_akhir'], 1, True)}° | {r['n_deteksi']}x lihat")
             s = tanya_angka(f"  Simpangan akhir {a.target} dalam cm (Enter = tidak bisa diukur): ", True)
             if input("  Enter = simpan, u = ulangi (hanya kalau salah pasang / terganggu): ").strip().lower() == "u":
                 continue
